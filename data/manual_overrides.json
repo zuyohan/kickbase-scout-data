@@ -1,0 +1,28 @@
+{
+  "_comment": "Optionale manuelle Ergänzungen für Kickbase-IDs, Standard-Schützen, verletzte Spieler und optionale Marktwerte (Mio. €).",
+  "kickbase_ids": {},
+  "injured_players": [],
+  "set_piece_takers": [
+    "Joshua Kimmich",
+    "Harry Kane",
+    "Michael Olise",
+    "Florian Wirtz",
+    "Alejandro Grimaldo",
+    "Granit Xhaka",
+    "Julian Brandt",
+    "Serhou Guirassy",
+    "Nico Schlotterbeck",
+    "Angelo Stiller",
+    "Maximilian Mittelstädt",
+    "David Raum",
+    "Xavi Simons",
+    "Vincenzo Grifo",
+    "Nadiem Amiri",
+    "Andrej Kramaric",
+    "Maximilian Arnold",
+    "Marvin Ducksch",
+    "Kevin Stöger",
+    "Christopher Trimmel"
+  ],
+  "market_values_mio": {}
+}
