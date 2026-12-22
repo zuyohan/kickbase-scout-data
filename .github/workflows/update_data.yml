@@ -1,0 +1,79 @@
+name: Update Kickbase Scout Data & Deploy Pages
+
+on:
+  schedule:
+    # Täglich morgens um 06:30 UTC (07:30 MEZ / 08:30 MESZ)
+    - cron: '30 6 * * *'
+    # Mittwoch & Donnerstag abends um 22:30 UTC (direkt nach Pokal-/Europapokal-Spielen)
+    - cron: '30 22 * * 3,4'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+
+      - name: Python 3.12 einrichten
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Abhängigkeiten installieren
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Vorhandene Live-JSON als Fallback-Cache sichern (Best Effort)
+        continue-on-error: true
+        run: |
+          mkdir -p public
+          OWNER="${GITHUB_REPOSITORY%%/*}"
+          REPO="${GITHUB_REPOSITORY#*/}"
+          curl -fsSL "https://${OWNER}.github.io/${REPO}/players_data.json" -o public/players_data.json || true
+
+      - name: Unit-Tests ausführen
+        run: pytest -q
+
+      - name: Kickbase Scout Data Pipeline ausführen
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          FOOTBALL_DATA_API_KEY: ${{ secrets.FOOTBALL_DATA_API_KEY }}
+          LOG_LEVEL: INFO
+        run: python -m src.main
+
+      - name: Ausgabe-Datei prüfen (< 3 MB & valide)
+        run: |
+          test -s public/players_data.json
+          SIZE=$(wc -c < public/players_data.json)
+          echo "players_data.json Größe: ${SIZE} Bytes"
+          test "$SIZE" -lt 3145728
+          touch public/.nojekyll
+
+      - name: GitHub Pages konfigurieren
+        uses: actions/configure-pages@v5
+
+      - name: public/-Artefakt hochladen
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+
+      - name: Auf GitHub Pages veröffentlichen
+        id: deployment
+        uses: actions/deploy-pages@v4
