@@ -565,6 +565,15 @@ class StatsCollector:
         sorted_events = sorted(unique_events.items(), key=lambda kv: kv[1][0], reverse=True)[:45]
         logger.info("Lade %d aktuelle Spiel-Boxscores (BL/Pokal/Europa) für Einsatzminuten…", len(sorted_events))
 
+        # Track each team's most recent completed Bundesliga event date to detect fresh red/5th-yellow suspensions
+        latest_bl_date_by_team: dict[str, str] = {}
+        for _, (ev_date_str, comp_name, _, h_short, _, a_short, _) in sorted_events:
+            if comp_name != "Bundesliga":
+                continue
+            for ts in (h_short, a_short):
+                if ts not in latest_bl_date_by_team or ev_date_str > latest_bl_date_by_team[ts]:
+                    latest_bl_date_by_team[ts] = ev_date_str
+
         for ev_id, (ev_date_str, comp_name, slug, h_short, h_name, a_short, a_name) in sorted_events:
             try:
                 r_sum = self.client.get(f"{ESPN_SOCCER_BASE_URL}/{slug}/summary?event={ev_id}")
@@ -597,6 +606,15 @@ class StatsCollector:
                     subbed_in = bool(entry.get("subbedIn"))
                     subbed_out = bool(entry.get("subbedOut"))
                     plays = entry.get("plays") or []
+
+                    # Detect genuine fresh suspension from the club's most recent completed Bundesliga match
+                    if comp_name == "Bundesliga" and ev_date_str == latest_bl_date_by_team.get(side_short):
+                        got_red = any(isinstance(pl, dict) and pl.get("redCard") for pl in plays)
+                        got_yellow = any(isinstance(pl, dict) and pl.get("yellowCard") for pl in plays)
+                        if got_red and not target.suspension_status:
+                            target.suspension_status = "Gelb-Rot-Sperre" if got_yellow else "Rotsperre"
+                        elif got_yellow and target.yellow_cards in (5, 10, 15) and not target.suspension_status:
+                            target.suspension_status = f"Gelbsperre ({target.yellow_cards}. Gelbe)"
 
                     sub_minutes = [
                         _parse_clock_minute((pl.get("clock") or {}).get("displayValue"))

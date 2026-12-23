@@ -51,6 +51,7 @@ from src.models import (
 )
 from src.processors.press_analyzer import PressAnalyzer
 from src.processors.scoring_engine import CATEGORY_NAMES, ScoringEngine
+from src.processors.team_briefings import build_teams_briefings
 from src.utils.matching import fuzzy_match_player, player_match_key
 
 logger = logging.getLogger(__name__)
@@ -154,9 +155,12 @@ def merge_fotmob_and_fallback_players(
             # Always prefer richer multi-competition recent boxscores (BL + Pokal + CL/EL) from ESPN/Understat
             if fb.recent_appearances:
                 fm.recent_appearances = fb.recent_appearances
-            if fb.injury_status and not fm.injury_status:
+            if fb.injury_status and (not fm.injury_status or fm.injury_status == "Verletzt"):
                 fm.injury_status = fb.injury_status
-                fm.injury_return = fb.injury_return
+                if fb.injury_return and not fm.injury_return:
+                    fm.injury_return = fb.injury_return
+            if fb.suspension_status and not fm.suspension_status:
+                fm.suspension_status = fb.suspension_status
             if fm.starts == 0 and fb.starts > 0:
                 fm.starts = fb.starts
 
@@ -329,7 +333,14 @@ def run_pipeline(
         now_utc=now_utc,
     )
 
-    # 8. Strict Pydantic v2 validation of complete output
+    # 8. Build per-club TeamInfo briefings (all 18 Bundesliga teams: last_match + unavailable_players)
+    teams_briefings = build_teams_briefings(
+        schedule=schedule,
+        context=context_bundle,
+        raw_players=raw_players,
+    )
+
+    # 9. Strict Pydantic v2 validation of complete output
     dataset = PlayersDataset(
         meta=Meta(
             generated_at=now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -337,13 +348,14 @@ def run_pipeline(
             schema_version=SCHEMA_VERSION,
         ),
         players=scored_players,
+        teams=teams_briefings,
     )
 
-    # 9. Atomic write
+    # 10. Atomic write
     size_bytes = _atomic_write_json(dataset, output_path)
     elapsed = time.monotonic() - started_at
 
-    # 10. Diagnostic summary + 2 live player proofs read directly back from output_path
+    # 11. Diagnostic summary + live player & team proofs read directly back from output_path
     _print_diagnostic_summary(output_path, size_bytes, elapsed, all_warnings)
     return dataset
 
@@ -437,6 +449,43 @@ def _print_diagnostic_summary(
             f"Int={df['interceptions']}, Rec={df['recoveries']}, xGA={df['xg_against_on_pitch']}"
         )
         print(f"      Physical        : {ph}")
+
+    # Teams Briefing Summary & 2 real clubs directly from public/players_data.json
+    teams_map = saved.get("teams") or {}
+    teams_with_last = sum(1 for t in teams_map.values() if t.get("last_match") is not None)
+    all_unavail = [u for t in teams_map.values() for u in (t.get("unavailable_players") or [])]
+    susp_count = sum(1 for u in all_unavail if u.get("type") == "SUSPENDED")
+    inj_count = sum(1 for u in all_unavail if u.get("type") == "INJURED")
+
+    print("\n  Vereins-Briefings (`teams`):")
+    print(
+        f"    - Vereine gesamt  : {len(teams_map)} | Mit letztem Pflichtspiel: {teams_with_last}/{len(teams_map)}"
+    )
+    print(
+        f"    - Ausfälle gesamt : {len(all_unavail)} Spieler (SUSPENDED={susp_count}, INJURED={inj_count})"
+    )
+
+    sample_teams = sorted(
+        teams_map.values(),
+        key=lambda t: (len(t.get("unavailable_players") or []) > 0, t.get("last_match") is not None, t.get("team", "")),
+        reverse=True,
+    )[:2]
+    print("\n  Live-Beweis — 2 Vereine direkt aus public/players_data.json:")
+    for idx, t in enumerate(sample_teams, start=1):
+        lm = t.get("last_match")
+        unav = t.get("unavailable_players") or []
+        lm_str = (
+            f"{lm['date']} | {lm['competition']} | {'H' if lm['is_home'] else 'A'} vs. {lm['opponent']} "
+            f"({lm['result'] or 'o. Erg.'})"
+            if lm
+            else "None"
+        )
+        print(f"  [{idx}] {t['team']} ({t['team_short']})")
+        print(f"      last_match          : {lm_str}")
+        print(f"      unavailable_players : {len(unav)} Einträge")
+        for u in unav[:5]:
+            ret = f" | Rückkehr: {u['expected_return']}" if u.get("expected_return") else ""
+            print(f"        - [{u['type']}] {u['name']} ({u['position'] or '?'}) — {u['reason']}{ret}")
 
     if warnings:
         print(f"\n  Hinweise / Graceful Degradation ({len(warnings)}):")

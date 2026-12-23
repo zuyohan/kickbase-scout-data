@@ -14,6 +14,7 @@ RiskLevel = Literal["LOW", "MEDIUM", "HIGH"]
 LuckStatus = Literal["OVERPERFORMING", "FAIR", "UNDERPERFORMING"]
 PressSentiment = Literal["POSITIVE", "NEUTRAL", "WARNING"]
 PerformanceDataSource = Literal["fotmob", "mixed", "fallback"]
+UnavailableType = Literal["INJURED", "SUSPENDED"]
 
 
 def _ensure_finite(value: float, digits: int = 2) -> float:
@@ -243,9 +244,33 @@ class PlayerRecord(StrictBaseModel):
     context: PlayerContext
 
 
+class TeamLastMatch(StrictBaseModel):
+    date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    competition: str = Field(min_length=1)
+    opponent: str = Field(min_length=1)
+    is_home: bool
+    result: str | None = Field(default=None)
+
+
+class TeamUnavailablePlayer(StrictBaseModel):
+    name: str = Field(min_length=1)
+    position: Position | None = Field(default=None)
+    type: UnavailableType
+    reason: str = Field(min_length=1)
+    expected_return: str | None = Field(default=None)
+
+
+class TeamInfo(StrictBaseModel):
+    team: str = Field(min_length=1)
+    team_short: str = Field(min_length=2, max_length=5)
+    last_match: TeamLastMatch | None = Field(default=None)
+    unavailable_players: list[TeamUnavailablePlayer] = Field(default_factory=list)
+
+
 class PlayersDataset(StrictBaseModel):
     meta: Meta
     players: list[PlayerRecord] = Field(min_length=1)
+    teams: dict[str, TeamInfo] = Field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -279,6 +304,14 @@ class TeamFixture:
     matchday: int | None = None
     event_id: str | None = None
     source: str = "openligadb"
+    goals_for: int | None = None
+    goals_against: int | None = None
+
+    @property
+    def result_str(self) -> str | None:
+        if self.goals_for is None or self.goals_against is None:
+            return None
+        return f"{self.goals_for}:{self.goals_against}"
 
 
 @dataclass
@@ -287,6 +320,7 @@ class ScheduleBundle:
     current_matchday: int
     standings: dict[str, TeamStanding] = field(default_factory=dict)
     recent_matches_by_team: dict[str, list[TeamFixture]] = field(default_factory=dict)
+    last_match_by_team: dict[str, TeamFixture] = field(default_factory=dict)
     upcoming_bl_by_team: dict[str, list[UpcomingBundesligaMatch]] = field(default_factory=dict)
     upcoming_other_by_team: dict[str, list[UpcomingOtherCompetition]] = field(default_factory=dict)
     rest_days_by_team: dict[str, int] = field(default_factory=dict)
@@ -333,6 +367,7 @@ class RawPlayerStats:
     fotmob_rating: float | None = None
     injury_status: str | None = None
     injury_return: str | None = None
+    suspension_status: str | None = None
     recent_appearances: list[PlayerAppearance] = field(default_factory=list)
     data_source: str = "fotmob"
     performance_source: PerformanceDataSource = "fallback"
@@ -358,3 +393,4 @@ class InjuryEntry:
     status: str
     expected_return: str
     source: str = "rss"
+    unavailable_type: UnavailableType = "INJURED"

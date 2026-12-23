@@ -266,6 +266,104 @@ def _map_fotmob_position_codes(codes: list[int] | None) -> Position:
     return "MF"
 
 
+_MONTH_DE: dict[str, str] = {
+    "january": "Januar",
+    "february": "Februar",
+    "march": "März",
+    "april": "April",
+    "may": "Mai",
+    "june": "Juni",
+    "july": "Juli",
+    "august": "August",
+    "september": "September",
+    "october": "Oktober",
+    "november": "November",
+    "december": "Dezember",
+}
+
+_FOTMOB_INJURY_DE: dict[str, str] = {
+    "muscle injury": "Muskelverletzung",
+    "hamstring injury": "Oberschenkelverletzung",
+    "thigh injury": "Oberschenkelverletzung",
+    "knee injury": "Knieverletzung",
+    "acl injury": "Kreuzbandriss",
+    "cruciate ligament injury": "Kreuzbandriss",
+    "foot injury": "Fußverletzung",
+    "ankle injury": "Sprunggelenksverletzung",
+    "calf injury": "Wadenverletzung",
+    "groin injury": "Adduktorenverletzung",
+    "adductor injury": "Adduktorenverletzung",
+    "back injury": "Rückenverletzung",
+    "shoulder injury": "Schulterverletzung",
+    "hip injury": "Hüftverletzung",
+    "head injury": "Kopfverletzung",
+    "concussion": "Gehirnerschütterung",
+    "illness": "Krank / Infekt",
+    "sick": "Krank / Infekt",
+    "knock": "Angeschlagen",
+    "broken leg": "Beinbruch",
+    "broken ankle": "Knöchelbruch",
+    "broken collarbone": "Schlüsselbeinbruch",
+    "broken foot": "Fußbruch",
+    "meniscus injury": "Meniskusverletzung",
+    "ligament injury": "Bänderverletzung",
+    "physical discomfort": "Körperliche Beschwerden",
+    "eye injury": "Augenverletzung",
+    "toe injury": "Zehenverletzung",
+    "tooth injury": "Zahnverletzung",
+    "achilles tendon injury": "Achillessehnenverletzung",
+    "achilles injury": "Achillessehnenverletzung",
+    "rib injury": "Rippenverletzung",
+    "yellow card suspension": "Gelbsperre (5. Gelbe)",
+    "red card suspension": "Rotsperre",
+    "indirect red card suspension": "Gelb-Rot-Sperre",
+    "suspended": "Gesperrt",
+    "suspension": "Gesperrt",
+    "injured": "Verletzt",
+    "injury": "Verletzt",
+}
+
+
+def _localize_fotmob_reason(raw: str) -> str:
+    cleaned = raw.strip()
+    if not cleaned:
+        return "Verletzt"
+    low = cleaned.lower()
+    if low in _FOTMOB_INJURY_DE:
+        return _FOTMOB_INJURY_DE[low]
+    if "yellow card" in low and "susp" in low:
+        return "Gelbsperre (5. Gelbe)"
+    if "indirect red" in low or "second yellow" in low:
+        return "Gelb-Rot-Sperre"
+    if "red card" in low and "susp" in low:
+        return "Rotsperre"
+    if "susp" in low:
+        return "Gesperrt"
+    return cleaned
+
+
+def _localize_fotmob_return(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    cleaned = raw.strip()
+    if not cleaned or cleaned.lower() in {"unknown", "unbekannt", "tbd", "-"}:
+        return None
+    out = cleaned
+    out = re.sub(r"\bEarly\b", "Anfang", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bMid\b", "Mitte", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bLate\b", "Ende", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bAbout\b", "Ca.", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bweeks\b", "Wochen", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bweek\b", "Woche", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bdays\b", "Tage", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bmonths\b", "Monate", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bDoubtful\b", "Fraglich", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bA few\b", "Wenige", out, flags=re.IGNORECASE)
+    for en, de in _MONTH_DE.items():
+        out = re.sub(rf"\b{en}\b", de, out, flags=re.IGNORECASE)
+    return out
+
+
 def _extract_next_data(html: str) -> dict[str, Any] | None:
     m = _NEXT_DATA_RE.search(html)
     if not m:
@@ -289,15 +387,23 @@ def parse_fotmob_player_page_data(
     if not isinstance(player_data, dict):
         return False
 
-    # Optional injury information directly from FotMob player profile
+    # Optional injury / suspension information directly from FotMob player profile
     inj = player_data.get("injuryInformation")
     if isinstance(inj, dict) and inj.get("name"):
-        base_record.injury_status = str(inj.get("name"))
+        reason = _localize_fotmob_reason(str(inj.get("name")))
         ret = inj.get("expectedReturn")
+        ret_raw: str | None = None
         if isinstance(ret, dict):
-            base_record.injury_return = str(ret.get("expectedReturnFallback") or "Unbekannt")
+            ret_raw = str(ret.get("expectedReturnFallback") or "").strip() or None
         elif isinstance(ret, str) and ret.strip():
-            base_record.injury_return = ret.strip()
+            ret_raw = ret.strip()
+        localized_ret = _localize_fotmob_return(ret_raw)
+        if any(tok in reason.lower() for tok in ("sperre", "gesperrt", "susp")):
+            base_record.suspension_status = reason
+        else:
+            base_record.injury_status = reason
+        if localized_ret:
+            base_record.injury_return = localized_ret
 
     # Check that firstSeasonStats corresponds to the active 1. Bundesliga season
     main_league = player_data.get("mainLeague") or {}
@@ -627,9 +733,11 @@ class FotMobCollector:
                     except Exception as exc:
                         logger.debug("FotMob CDN Board %s fehlgeschlagen: %s", b_name, exc)
 
-        # Ensure every player with >0 minutes is targeted for full 6-category detail fetch
+        # Ensure every player with >0 minutes OR flagged injured/suspended on squad page gets detail fetch
         target_ids = sorted(
-            pid for pid, rec in players_by_id.items() if rec.minutes > 0 or pid in active_ids
+            pid
+            for pid, rec in players_by_id.items()
+            if rec.minutes > 0 or pid in active_ids or rec.injury_status is not None or rec.suspension_status is not None
         )
         logger.info(
             "Lade FotMob Live-Detailstatistiken für %d aktive Bundesliga-Spieler (max %d parallele Requests)…",
@@ -653,10 +761,11 @@ class FotMobCollector:
                     pdata = fut.result()
                     if pdata and parse_fotmob_player_page_data(pdata, rec):
                         detailed_ok += 1
-                    else:
+                    elif rec.minutes > 0:
                         detailed_fail += 1
                 except Exception as exc:
-                    detailed_fail += 1
+                    if rec.minutes > 0:
+                        detailed_fail += 1
                     logger.debug("FotMob Detail-Fehler für Spieler %d: %s", pid, exc)
 
         if detailed_fail > 0:
@@ -755,6 +864,18 @@ class FotMobCollector:
                 name = str(member.get("name") or "").strip()
                 if not pid or not name:
                     continue
+
+                squad_inj_status: str | None = None
+                squad_inj_return: str | None = None
+                squad_susp_status: str | None = None
+                if member.get("suspended"):
+                    squad_susp_status = "Gesperrt"
+                if member.get("injured") or isinstance(member.get("injury"), dict):
+                    inj_obj = member.get("injury") if isinstance(member.get("injury"), dict) else {}
+                    squad_inj_status = "Verletzt"
+                    exp_raw = str(inj_obj.get("expectedReturn") or "").strip() or None
+                    squad_inj_return = _localize_fotmob_return(exp_raw)
+
                 records.append(
                     RawPlayerStats(
                         name=name,
@@ -762,6 +883,9 @@ class FotMobCollector:
                         team_short=team_short,
                         position=pos,
                         fotmob_id=pid,
+                        injury_status=squad_inj_status,
+                        injury_return=squad_inj_return,
+                        suspension_status=squad_susp_status,
                         data_source="fotmob",
                         performance_source="fotmob",
                         performance_details=PerformanceDetails(),

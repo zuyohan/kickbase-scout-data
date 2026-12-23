@@ -57,6 +57,83 @@ def _normalize_competition_name(raw_name: str) -> str:
     return raw_name.strip() or "Pokal/International"
 
 
+def is_friendly_competition(competition: str) -> bool:
+    low = competition.strip().lower()
+    return any(
+        tok in low
+        for tok in ("friendly", "friendlies", "testspiel", "testmatch", "freundschaft")
+    )
+
+
+def _extract_openligadb_score(match: dict[str, Any]) -> tuple[int | None, int | None]:
+    """Extract final (home_goals, away_goals) from OpenLigaDB `matchResults`."""
+    results = match.get("matchResults")
+    if not isinstance(results, list) or not results:
+        return None, None
+
+    valid = [
+        r
+        for r in results
+        if isinstance(r, dict)
+        and isinstance(r.get("pointsTeam1"), int)
+        and isinstance(r.get("pointsTeam2"), int)
+    ]
+    if not valid:
+        return None, None
+
+    # Prefer non-halftime results (resultTypeID != 1) with highest resultOrderID (handles 90 min, ET, pens)
+    non_ht = [r for r in valid if r.get("resultTypeID") != 1]
+    pool = non_ht if non_ht else valid
+    chosen = max(pool, key=lambda r: (int(r.get("resultOrderID") or 0), int(r.get("resultTypeID") or 0)))
+    return int(chosen["pointsTeam1"]), int(chosen["pointsTeam2"])
+
+
+def _extract_espn_score(comp_entry: dict[str, Any]) -> int | None:
+    raw = comp_entry.get("score")
+    if isinstance(raw, dict):
+        val = raw.get("value")
+        if isinstance(val, (int, float)):
+            return int(round(val))
+        raw = raw.get("displayValue")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return int(round(raw))
+    if isinstance(raw, str) and raw.strip().isdigit():
+        return int(raw.strip())
+    return None
+
+
+def select_last_competitive_match(
+    fixtures: list[TeamFixture],
+    today: date,
+) -> TeamFixture | None:
+    """
+    Pick the most recent already-finished competitive match for a club.
+    Excludes friendlies whenever any competitive match is available.
+    Prefers fixtures that carry a score result and authoritative sources on ties.
+    """
+    finished_past = [
+        fx
+        for fx in fixtures
+        if fx.is_finished and date.fromisoformat(fx.date) <= today
+    ]
+    if not finished_past:
+        return None
+
+    competitive = [fx for fx in finished_past if not is_friendly_competition(fx.competition)]
+    pool = competitive if competitive else finished_past
+
+    source_rank = {"openligadb": 3, "football-data": 2, "fotmob": 2, "espn": 1}
+    return max(
+        pool,
+        key=lambda fx: (
+            fx.date,
+            fx.datetime_utc,
+            1 if fx.result_str is not None else 0,
+            source_rank.get(fx.source, 0),
+        ),
+    )
+
+
 def compute_opponent_difficulty(
     opponent_strength: float,
     min_strength: float,
@@ -251,6 +328,7 @@ class ScheduleCollector:
             finished = bool(match.get("matchIsFinished"))
             date_str = dt.date().isoformat()
             iso_utc = dt.isoformat().replace("+00:00", "Z")
+            g1, g2 = _extract_openligadb_score(match) if finished else (None, None)
 
             if not active_team_shorts or short1 in active_team_shorts:
                 fixtures.append(
@@ -265,6 +343,8 @@ class ScheduleCollector:
                         is_finished=finished,
                         matchday=md if competition_label == "Bundesliga" else None,
                         source="openligadb",
+                        goals_for=g1,
+                        goals_against=g2,
                     )
                 )
             if not active_team_shorts or short2 in active_team_shorts:
@@ -280,6 +360,8 @@ class ScheduleCollector:
                         is_finished=finished,
                         matchday=md if competition_label == "Bundesliga" else None,
                         source="openligadb",
+                        goals_for=g2,
+                        goals_against=g1,
                     )
                 )
 
@@ -321,6 +403,9 @@ class ScheduleCollector:
                 finished = m.get("status") in {"FINISHED", "AWARDED"}
                 date_str = dt.date().isoformat()
                 iso_utc = dt.isoformat().replace("+00:00", "Z")
+                ft_score = (m.get("score") or {}).get("fullTime") or {}
+                h_goals = ft_score.get("home") if finished and isinstance(ft_score.get("home"), int) else None
+                a_goals = ft_score.get("away") if finished and isinstance(ft_score.get("away"), int) else None
 
                 if h_short in active_team_shorts:
                     fixtures.append(
@@ -334,6 +419,8 @@ class ScheduleCollector:
                             is_home=True,
                             is_finished=finished,
                             source="football-data",
+                            goals_for=h_goals,
+                            goals_against=a_goals,
                         )
                     )
                 if a_short in active_team_shorts:
@@ -348,6 +435,8 @@ class ScheduleCollector:
                             is_home=False,
                             is_finished=finished,
                             source="football-data",
+                            goals_for=a_goals,
+                            goals_against=h_goals,
                         )
                     )
         return fixtures
@@ -370,7 +459,7 @@ class ScheduleCollector:
         leagues = sports[0].get("leagues", []) if sports else []
         teams = leagues[0].get("teams", []) if leagues else []
 
-        window_start = ref_now.date() - timedelta(days=15)
+        window_start = ref_now.date() - timedelta(days=30)
         window_end = ref_now.date() + timedelta(days=25)
         fixtures: list[TeamFixture] = []
 
@@ -399,7 +488,7 @@ class ScheduleCollector:
                         or ""
                     )
                     comp = _normalize_competition_name(league_raw)
-                    if comp == "Bundesliga":
+                    if comp == "Bundesliga" or is_friendly_competition(comp):
                         continue
 
                     dt = _parse_iso_datetime(ev.get("date"))
@@ -433,6 +522,8 @@ class ScheduleCollector:
                     completed = bool(
                         ((comp0.get("status") or {}).get("type") or {}).get("completed")
                     )
+                    own_goals = _extract_espn_score(own_comp) if completed else None
+                    opp_goals = _extract_espn_score(opp_comp) if completed else None
 
                     fixtures.append(
                         TeamFixture(
@@ -446,6 +537,8 @@ class ScheduleCollector:
                             is_finished=completed,
                             event_id=str(ev.get("id") or "") or None,
                             source="espn",
+                            goals_for=own_goals,
+                            goals_against=opp_goals,
                         )
                     )
 
@@ -496,6 +589,7 @@ class ScheduleCollector:
         max_strength = max(strengths) if strengths else 4.0
 
         recent_by_team: dict[str, list[TeamFixture]] = {}
+        last_match_by_team: dict[str, TeamFixture] = {}
         upcoming_bl_by_team: dict[str, list[UpcomingBundesligaMatch]] = {}
         upcoming_other_by_team: dict[str, list[UpcomingOtherCompetition]] = {}
         rest_days_by_team: dict[str, int] = {}
@@ -507,6 +601,11 @@ class ScheduleCollector:
             team_bl = [f for f in bl_fixtures if f.team_short == team_short]
             team_other = [f for f in all_other if f.team_short == team_short]
             combined = team_bl + team_other
+
+            # Latest finished competitive match across all competitions (for TeamInfo.last_match)
+            latest_comp = select_last_competitive_match(combined, today)
+            if latest_comp is not None:
+                last_match_by_team[team_short] = latest_comp
 
             # Recent finished matches (last 14 days, newest first)
             recent: list[TeamFixture] = []
@@ -587,6 +686,7 @@ class ScheduleCollector:
             current_matchday=current_matchday,
             standings=standings,
             recent_matches_by_team=recent_by_team,
+            last_match_by_team=last_match_by_team,
             upcoming_bl_by_team=upcoming_bl_by_team,
             upcoming_other_by_team=upcoming_other_by_team,
             rest_days_by_team=rest_days_by_team,

@@ -15,7 +15,14 @@ from pathlib import Path
 from typing import Any
 
 from src.config import CLUB_BY_SHORT, MANUAL_OVERRIDES_PATH
-from src.models import InjuredCompetitor, InjuryEntry, NewsArticle, Position, RawPlayerStats
+from src.models import (
+    InjuredCompetitor,
+    InjuryEntry,
+    NewsArticle,
+    Position,
+    RawPlayerStats,
+    UnavailableType,
+)
 from src.utils.matching import (
     extract_surname,
     normalize_ascii_simple,
@@ -26,19 +33,22 @@ from src.utils.matching import (
 
 logger = logging.getLogger(__name__)
 
-_INJURY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\bkreuzband(?:riss)?\b", re.IGNORECASE), "Verletzt (Kreuzband)"),
-    (re.compile(r"\bsyndesmose\w*\b", re.IGNORECASE), "Verletzt (Syndesmose)"),
-    (re.compile(r"\bmuskelfaserriss\b", re.IGNORECASE), "Verletzt (Muskelfaserriss)"),
-    (re.compile(r"\bmuskelverletzung|muskulär\w*\b", re.IGNORECASE), "Verletzt (Muskelverletzung)"),
-    (re.compile(r"\badduktoren\w*\b", re.IGNORECASE), "Verletzt (Adduktoren)"),
-    (re.compile(r"\boberschenkel\w*\b", re.IGNORECASE), "Verletzt (Oberschenkel)"),
-    (re.compile(r"\bknie(?:verletzung|probleme)?\b", re.IGNORECASE), "Verletzt (Knie)"),
-    (re.compile(r"\bwade(?:nverletzung|nprobleme)?\b", re.IGNORECASE), "Verletzt (Wade)"),
-    (re.compile(r"\bsprunggelenk\w*\b", re.IGNORECASE), "Verletzt (Sprunggelenk)"),
-    (re.compile(r"\b(?:rot|gelb-?rot|gelb)?sperre|gesperrt\b", re.IGNORECASE), "Gesperrt"),
-    (re.compile(r"\berkältet|erkältung|infekt|krank\b", re.IGNORECASE), "Krank / Infekt"),
-    (re.compile(r"\bfällt\s+(?:aus|lange\s+aus)|verletzt|ausfall|operation\b", re.IGNORECASE), "Verletzt"),
+_INJURY_PATTERNS: tuple[tuple[re.Pattern[str], str, UnavailableType], ...] = (
+    (re.compile(r"\bgelb-?rot(?:-?sperre|\s+gesperrt)\b", re.IGNORECASE), "Gelb-Rot-Sperre", "SUSPENDED"),
+    (re.compile(r"\bgelbsperre|5\.\s*gelbe(?:\s+karte)?|fünfte\s+gelbe\b", re.IGNORECASE), "Gelbsperre (5. Gelbe)", "SUSPENDED"),
+    (re.compile(r"\brotsperre|rot-?sperre|nach\s+rot(?:er\s+karte)?\s+gesperrt\b", re.IGNORECASE), "Rotsperre", "SUSPENDED"),
+    (re.compile(r"\bgesperrt|spiel(?:e)?\s+sperre\b", re.IGNORECASE), "Gesperrt", "SUSPENDED"),
+    (re.compile(r"\bkreuzband(?:riss)?\b", re.IGNORECASE), "Verletzt (Kreuzband)", "INJURED"),
+    (re.compile(r"\bsyndesmose\w*\b", re.IGNORECASE), "Verletzt (Syndesmose)", "INJURED"),
+    (re.compile(r"\bmuskelfaserriss\b", re.IGNORECASE), "Verletzt (Muskelfaserriss)", "INJURED"),
+    (re.compile(r"\bmuskelverletzung|muskulär\w*\b", re.IGNORECASE), "Verletzt (Muskelverletzung)", "INJURED"),
+    (re.compile(r"\badduktoren\w*\b", re.IGNORECASE), "Verletzt (Adduktoren)", "INJURED"),
+    (re.compile(r"\boberschenkel\w*\b", re.IGNORECASE), "Verletzt (Oberschenkel)", "INJURED"),
+    (re.compile(r"\bknie(?:verletzung|probleme)?\b", re.IGNORECASE), "Verletzt (Knie)", "INJURED"),
+    (re.compile(r"\bwade(?:nverletzung|nprobleme)?\b", re.IGNORECASE), "Verletzt (Wade)", "INJURED"),
+    (re.compile(r"\bsprunggelenk\w*\b", re.IGNORECASE), "Verletzt (Sprunggelenk)", "INJURED"),
+    (re.compile(r"\berkältet|erkältung|infekt|krank\b", re.IGNORECASE), "Krank / Infekt", "INJURED"),
+    (re.compile(r"\bfällt\s+(?:aus|lange\s+aus)|verletzt|ausfall|operation\b", re.IGNORECASE), "Verletzt", "INJURED"),
 )
 
 _RETURN_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -96,6 +106,14 @@ class ContextBundle:
     overrides: ManualOverrides
     self_injured_keys: set[str] = field(default_factory=set)
     injured_competitors_by_player_key: dict[str, list[InjuredCompetitor]] = field(default_factory=dict)
+    unavailable_by_team: dict[str, list[InjuryEntry]] = field(default_factory=dict)
+
+
+def classify_unavailable_type(status_text: str) -> UnavailableType:
+    low = status_text.strip().lower()
+    if any(tok in low for tok in ("sperre", "gesperrt", "susp", "yellow card", "red card")):
+        return "SUSPENDED"
+    return "INJURED"
 
 
 def load_manual_overrides(path: Path = MANUAL_OVERRIDES_PATH) -> ManualOverrides:
@@ -131,14 +149,20 @@ def load_manual_overrides(path: Path = MANUAL_OVERRIDES_PATH) -> ManualOverrides
             _, team_short = resolve_team(str(entry.get("team") or entry.get("team_short") or ""))
             pos_raw = str(entry.get("position") or "").upper()
             pos: Position | None = pos_raw if pos_raw in ("GK", "DEF", "MF", "FW") else None  # type: ignore[assignment]
+            raw_status = str(entry.get("status") or "Verletzt")
+            raw_type = str(entry.get("type") or "").strip().upper()
+            u_type: UnavailableType = (
+                raw_type if raw_type in ("INJURED", "SUSPENDED") else classify_unavailable_type(raw_status)
+            )  # type: ignore[assignment]
             manual_injuries.append(
                 InjuryEntry(
                     name=name,
                     team_short=team_short,
                     position=pos,
-                    status=str(entry.get("status") or "Verletzt"),
+                    status=raw_status,
                     expected_return=str(entry.get("expected_return") or "Unbekannt"),
                     source="manual",
+                    unavailable_type=u_type,
                 )
             )
 
@@ -153,10 +177,10 @@ def load_manual_overrides(path: Path = MANUAL_OVERRIDES_PATH) -> ManualOverrides
         return ManualOverrides()
 
 
-def _detect_injury_status(text: str) -> str | None:
-    for pattern, label in _INJURY_PATTERNS:
+def _detect_injury_status(text: str) -> tuple[str, UnavailableType] | None:
+    for pattern, label, u_type in _INJURY_PATTERNS:
         if pattern.search(text):
-            return label
+            return label, u_type
     return None
 
 
@@ -195,27 +219,43 @@ class ContextCollector:
         overrides = load_manual_overrides(self.overrides_path)
         injuries_by_key: dict[str, InjuryEntry] = {}
 
-        # 1. Structured injuries from stats collector (e.g. ESPN roster injuries)
+        # 1. Structured injuries & suspensions from FotMob / ESPN live player data
         for p in players:
-            if p.injury_status:
-                key = player_match_key(p.name, p.team_short)
+            key = player_match_key(p.name, p.team_short)
+            if p.suspension_status:
+                injuries_by_key[key] = InjuryEntry(
+                    name=p.name,
+                    team_short=p.team_short,
+                    position=p.position,
+                    status=p.suspension_status,
+                    expected_return="Nächster Spieltag",
+                    source=p.data_source,
+                    unavailable_type="SUSPENDED",
+                )
+            elif p.injury_status:
                 injuries_by_key[key] = InjuryEntry(
                     name=p.name,
                     team_short=p.team_short,
                     position=p.position,
                     status=p.injury_status,
                     expected_return=p.injury_return or "Unbekannt",
-                    source="stats",
+                    source=p.data_source,
+                    unavailable_type=classify_unavailable_type(p.injury_status),
                 )
 
-        # 2. RSS / Press Conference injury extraction
+        # 2. RSS / Press Conference injury & suspension extraction
         for art in articles:
             combined_text = f"{art.title}. {art.summary}"
-            status = _detect_injury_status(combined_text)
-            if not status:
+            detected = _detect_injury_status(combined_text)
+            if not detected:
                 continue
+            status, u_type = detected
             # Ignore positive comeback headlines ("zurück im Mannschaftstraining", "wieder fit")
-            if re.search(r"\b(?:wieder fit|comeback|zurück im training|entwarnung)\b", combined_text, re.IGNORECASE):
+            if u_type == "INJURED" and re.search(
+                r"\b(?:wieder fit|comeback|zurück im training|entwarnung)\b",
+                combined_text,
+                re.IGNORECASE,
+            ):
                 continue
 
             text_norm = normalize_name(combined_text)
@@ -243,7 +283,11 @@ class ContextCollector:
 
                 if matched:
                     key = player_match_key(p.name, p.team_short)
-                    if key not in injuries_by_key:
+                    existing_entry = injuries_by_key.get(key)
+                    # Let explicit RSS suspensions upgrade a generic entry, or add new entries
+                    if existing_entry is None or (
+                        u_type == "SUSPENDED" and existing_entry.unavailable_type != "SUSPENDED"
+                    ):
                         injuries_by_key[key] = InjuryEntry(
                             name=p.name,
                             team_short=p.team_short,
@@ -251,6 +295,7 @@ class ContextCollector:
                             status=status,
                             expected_return=expected_return,
                             source=art.source,
+                            unavailable_type=u_type,
                         )
 
         # 3. Manual overrides (highest priority)
@@ -270,11 +315,14 @@ class ContextCollector:
                 status=manual.status,
                 expected_return=manual.expected_return,
                 source="manual",
+                unavailable_type=manual.unavailable_type,
             )
 
-        # Group injuries by (team_short, position)
+        # Group injuries by (team_short, position) and by team_short
         by_team_pos: dict[tuple[str, Position], list[tuple[str, InjuryEntry]]] = {}
+        unavailable_by_team: dict[str, list[InjuryEntry]] = {}
         for key, entry in injuries_by_key.items():
+            unavailable_by_team.setdefault(entry.team_short, []).append(entry)
             if entry.position is not None:
                 by_team_pos.setdefault((entry.team_short, entry.position), []).append((key, entry))
 
@@ -301,4 +349,5 @@ class ContextCollector:
             overrides=overrides,
             self_injured_keys=set(injuries_by_key.keys()),
             injured_competitors_by_player_key=competitors_map,
+            unavailable_by_team=unavailable_by_team,
         )
