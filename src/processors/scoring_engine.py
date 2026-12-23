@@ -25,16 +25,19 @@ from src.models import (
     PlayerContext,
     PlayerRecord,
     Position,
+    PredictedXiStatus,
     PressItem,
     RawPlayerStats,
     RecentMatch,
     Recommendation,
     RiskLevel,
     ScheduleBundle,
+    TeamInfo,
+    TeamUnavailablePlayer,
     Verdict,
     Workload,
 )
-from src.utils.matching import make_short_name, normalize_ascii_simple, player_match_key
+from src.utils.matching import make_short_name, normalize_ascii_simple, normalize_name, player_match_key
 
 CATEGORY_NAMES: tuple[str, ...] = (
     "shooting",
@@ -251,6 +254,7 @@ class ScoringEngine:
         context: ContextBundle,
         press_by_key: dict[str, list[PressItem]],
         now_utc: datetime | None = None,
+        teams: dict[str, TeamInfo] | None = None,
     ) -> list[PlayerRecord]:
         ref_date = (now_utc or datetime.now(timezone.utc)).date()
 
@@ -270,6 +274,7 @@ class ScoringEngine:
                 ref_date=ref_date,
                 cohort_distributions=cohort_distributions,
                 category_composites=category_composites,
+                teams=teams,
             )
             scored.append(record)
 
@@ -378,6 +383,50 @@ class ScoringEngine:
 
         return distributions
 
+    def _find_own_absence(
+        self,
+        raw: RawPlayerStats,
+        context: ContextBundle,
+        teams: dict[str, TeamInfo] | None,
+    ) -> TeamUnavailablePlayer | None:
+        """Check whether the player is listed as SUSPENDED or INJURED in `teams[player.team].unavailable_players`."""
+        norm_g = normalize_name(raw.name)
+        norm_s = normalize_ascii_simple(raw.name)
+
+        if teams:
+            team_info = teams.get(raw.team)
+            if team_info is None:
+                for info in teams.values():
+                    if info.team_short == raw.team_short:
+                        team_info = info
+                        break
+            if team_info is not None:
+                for unav in team_info.unavailable_players:
+                    if normalize_name(unav.name) == norm_g or normalize_ascii_simple(unav.name) == norm_s:
+                        return unav
+
+        # Fallback if `teams` wasn't passed (e.g. legacy callers/tests using ContextBundle directly)
+        for entry in context.unavailable_by_team.get(raw.team_short, []):
+            if normalize_name(entry.name) == norm_g or normalize_ascii_simple(entry.name) == norm_s:
+                return TeamUnavailablePlayer(
+                    name=entry.name,
+                    position=entry.position,
+                    type=entry.unavailable_type,
+                    reason=entry.status,
+                    expected_return=None if entry.expected_return.lower() == "unbekannt" else entry.expected_return,
+                )
+
+        p_key = player_match_key(raw.name, raw.team_short)
+        if p_key in context.self_injured_keys:
+            return TeamUnavailablePlayer(
+                name=raw.name,
+                position=raw.position,
+                type="INJURED",
+                reason="Verletzt",
+                expected_return=None,
+            )
+        return None
+
     def score_single_player(
         self,
         raw: RawPlayerStats,
@@ -387,13 +436,15 @@ class ScoringEngine:
         ref_date: date,
         cohort_distributions: dict[Position, dict[str, list[list[float]]]] | None = None,
         category_composites: dict[Position, dict[str, list[float]]] | None = None,
+        teams: dict[str, TeamInfo] | None = None,
     ) -> PlayerRecord:
         p_key = player_match_key(raw.name, raw.team_short)
         name_simple = normalize_ascii_simple(raw.name)
         standing = schedule.standings.get(raw.team_short)
         team_matches = max(standing.matches if standing else 0, raw.games, 1)
 
-        is_self_injured = p_key in context.self_injured_keys
+        own_absence = self._find_own_absence(raw=raw, context=context, teams=teams)
+        is_self_unavailable = own_absence is not None
         injured_competitors = context.injured_competitors_by_player_key.get(p_key, [])
         upcoming_bl = schedule.upcoming_bl_by_team.get(raw.team_short, [])[:4]
         rest_days = schedule.rest_days_by_team.get(raw.team_short, 7)
@@ -406,11 +457,11 @@ class ScoringEngine:
             schedule=schedule,
             rest_days=rest_days,
             next_bl_date=next_bl_date,
-            is_self_injured=is_self_injured,
+            is_self_injured=is_self_unavailable,
             ref_date=ref_date,
         )
 
-        # B. Startelf probability (0-98)
+        # B. Startelf probability (0-98; strictly 0 if SUSPENDED or INJURED; Predicted-XI adjustment for fit players)
         recent_warning_press = self._has_recent_sentiment(press_items, "WARNING", ref_date, days=5)
         recent_positive_press = self._has_recent_sentiment(press_items, "POSITIVE", ref_date, days=5)
         startelf_prob = self._compute_startelf_probability(
@@ -421,7 +472,8 @@ class ScoringEngine:
             workload=workload,
             has_warning_press=recent_warning_press,
             has_injured_competitor=len(injured_competitors) > 0,
-            is_self_injured=is_self_injured,
+            own_absence=own_absence,
+            predicted_xi_status=raw.predicted_xi_status,
         )
 
         # C. Dynamic 6-category Performance-Index (no Kickbase point estimates!)
@@ -447,7 +499,7 @@ class ScoringEngine:
             upcoming_bundesliga=upcoming_bl,
         )
 
-        # E. Weighted Buy-Score & Verdict (index_score = 30% factor)
+        # E. Weighted Buy-Score & Verdict (index_score = 30% factor; own absence enforces AVOID + cap)
         buy_score = self._compute_buy_score(
             startelf_prob=startelf_prob,
             workload=workload,
@@ -456,10 +508,10 @@ class ScoringEngine:
             press_items=press_items,
             suspension_risk=suspension_risk,
             has_injured_competitor=len(injured_competitors) > 0,
-            is_self_injured=is_self_injured,
+            own_absence=own_absence,
             ref_date=ref_date,
         )
-        verdict = compute_verdict(buy_score)
+        verdict: Verdict = "AVOID" if own_absence is not None else compute_verdict(buy_score)
         summary_reason = self._build_summary_reason(
             verdict=verdict,
             startelf_prob=startelf_prob,
@@ -470,7 +522,8 @@ class ScoringEngine:
             has_positive_press=recent_positive_press,
             suspension_risk=suspension_risk,
             has_injured_competitor=len(injured_competitors) > 0,
-            is_self_injured=is_self_injured,
+            own_absence=own_absence,
+            predicted_xi_status=raw.predicted_xi_status,
         )
 
         kickbase_id = context.overrides.kickbase_ids.get(name_simple, "")
@@ -619,8 +672,13 @@ class ScoringEngine:
         workload: Workload,
         has_warning_press: bool,
         has_injured_competitor: bool,
-        is_self_injured: bool,
+        own_absence: TeamUnavailablePlayer | None,
+        predicted_xi_status: PredictedXiStatus = "UNKNOWN",
     ) -> int:
+        # Highest priority: own absence (SUSPENDED or INJURED) -> 0 %
+        if own_absence is not None:
+            return 0
+
         season_start_ratio = _clamp(raw.starts / max(team_matches, 1), 0.0, 1.0)
         season_base = 5.0 + season_start_ratio * 85.0
 
@@ -646,8 +704,11 @@ class ScoringEngine:
         if has_injured_competitor:
             prob += 8.0
 
-        if is_self_injured:
-            prob = min(prob - 45.0, 15.0)
+        # FotMob Predicted-XI signal for fit players
+        if predicted_xi_status == "STARTER":
+            prob = min(98.0, prob + 12.0)
+        elif predicted_xi_status == "BENCH":
+            prob = max(5.0, prob - 15.0)
 
         return _clamp_int(prob, 0, 98)
 
@@ -768,7 +829,7 @@ class ScoringEngine:
         press_items: list[PressItem],
         suspension_risk: bool,
         has_injured_competitor: bool,
-        is_self_injured: bool,
+        own_absence: TeamUnavailablePlayer | None,
         ref_date: date,
     ) -> int:
         # 1. Startelf & Belastung (35%)
@@ -825,8 +886,10 @@ class ScoringEngine:
             + SCORING_WEIGHTS["context"] * context_component
         )
 
-        if is_self_injured:
-            total = min(total, 28.0)
+        # Hard cap for unavailable players: SUSPENDED <= 30, INJURED <= 35
+        if own_absence is not None:
+            cap = 30.0 if own_absence.type == "SUSPENDED" else 35.0
+            total = min(total, cap)
 
         return _clamp_int(total, 0, 100)
 
@@ -858,8 +921,26 @@ class ScoringEngine:
         has_positive_press: bool,
         suspension_risk: bool,
         has_injured_competitor: bool,
-        is_self_injured: bool,
+        own_absence: TeamUnavailablePlayer | None,
+        predicted_xi_status: PredictedXiStatus = "UNKNOWN",
     ) -> str:
+        # Highest priority: clearly lead with the German absence reason
+        if own_absence is not None:
+            if own_absence.type == "SUSPENDED":
+                reason = f"Fällt am kommenden Spieltag aus ({own_absence.reason})."
+            else:
+                has_specific_reason = own_absence.reason.strip().lower() not in {"verletzt", "ausfall"}
+                if has_specific_reason and own_absence.expected_return:
+                    candidate = f"Aktuell verletzt ({own_absence.reason}, Rückkehr: {own_absence.expected_return})."
+                    reason = candidate if len(candidate) <= 120 else f"Aktuell verletzt ({own_absence.reason})."
+                elif has_specific_reason:
+                    reason = f"Aktuell verletzt ({own_absence.reason})."
+                elif own_absence.expected_return:
+                    reason = f"Aktuell verletzt (Rückkehr: {own_absence.expected_return})."
+                else:
+                    reason = "Aktuell verletzt und für den Spieltag keine Option."
+            return reason[:117].rstrip() + "…" if len(reason) > 120 else reason
+
         avg_diff = (
             sum(fx.difficulty for fx in upcoming_bl[:3]) / len(upcoming_bl[:3])
             if upcoming_bl
@@ -869,8 +950,11 @@ class ScoringEngine:
         positives: list[str] = []
         negatives: list[str] = []
 
-        if is_self_injured:
-            negatives.append("aktuell verletzt/fraglich")
+        if predicted_xi_status == "STARTER":
+            positives.append("laut FotMob-Vorschau in der Startelf")
+        elif predicted_xi_status == "BENCH":
+            negatives.append("laut FotMob-Vorschau auf der Bank")
+
         if workload.rest_bonus:
             positives.append("Schonungs-Bonus unter der Woche")
         if startelf_prob >= 80:

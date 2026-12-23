@@ -27,7 +27,7 @@ import httpx
 
 from src.collectors.context_collector import ContextCollector
 from src.collectors.fotmob_collector import FotMobCollector
-from src.collectors.press_collector import PressCollector
+from src.collectors.press_collector import PressBundle, PressCollector
 from src.collectors.schedule_collector import ScheduleCollector
 from src.collectors.stats_collector import StatsCollector
 from src.config import (
@@ -291,14 +291,20 @@ def run_pipeline(
         )
         all_warnings.extend(fallback_warnings)
 
-        # 4. Press & News (Free German RSS + optional YouTube PK transcripts)
-        articles, press_warnings = PressCollector(
+        raw_players = merge_fotmob_and_fallback_players(fotmob_players, fallback_players)
+
+        # 4. Press & News (Club-based German RSS + short bodies + official club YouTube PK transcripts)
+        active_team_shorts = set(schedule.standings.keys()) | {p.team_short for p in raw_players}
+        press_bundle = PressCollector(
             client=client,
             enable_youtube_pk=enable_youtube_pk,
-        ).collect(days_back=7, now_utc=now_utc)
-        all_warnings.extend(press_warnings)
-
-    raw_players = merge_fotmob_and_fallback_players(fotmob_players, fallback_players)
+        ).collect(
+            days_back=7,
+            now_utc=now_utc,
+            active_team_shorts=active_team_shorts,
+            players=raw_players,
+        )
+        all_warnings.extend(press_bundle.warnings)
 
     if not raw_players:
         previous = _load_previous_dataset(output_path)
@@ -314,30 +320,36 @@ def run_pipeline(
             "Keine Spielerdaten von externen Live-Quellen erhalten und kein vorheriger Datensatz vorhanden."
         )
 
-    # 5. Context & Injuries
-    context_bundle = ContextCollector().collect(players=raw_players, articles=articles)
-
-    # 6. Press Sentiment & Bullet Analysis (Gemini 2.5 Flash or deterministic keyword fallback)
-    press_by_key, analyzer_warnings = PressAnalyzer().analyze(
+    # 5. Per-Club Press & PK Analysis (Gemini 2.5 Flash structured output or enhanced offline fallback)
+    press_result = PressAnalyzer().analyze(
         players=raw_players,
-        articles=articles,
+        articles=press_bundle.articles,
+        articles_by_team=press_bundle.articles_by_team,
     )
-    all_warnings.extend(analyzer_warnings)
+    all_warnings.extend(press_result.warnings)
 
-    # 7. Scoring Engine (6 live categories, dynamic null redistribution, no Kickbase point estimates)
-    scored_players = ScoringEngine().score_players(
-        raw_players=raw_players,
-        schedule=schedule,
-        context=context_bundle,
-        press_by_key=press_by_key,
-        now_utc=now_utc,
+    # 6. Context & Injuries/Suspensions (FotMob + ESPN + RSS + Gemini detected_absences + manual overrides)
+    context_bundle = ContextCollector().collect(
+        players=raw_players,
+        articles=press_bundle.articles,
+        extra_absences=press_result.detected_absences,
     )
 
-    # 8. Build per-club TeamInfo briefings (all 18 Bundesliga teams: last_match + unavailable_players)
+    # 7. Build per-club TeamInfo briefings (all 18 Bundesliga teams: last_match + German unavailable_players)
     teams_briefings = build_teams_briefings(
         schedule=schedule,
         context=context_bundle,
         raw_players=raw_players,
+    )
+
+    # 8. Scoring Engine (own-absence AVOID priority + FotMob Predicted-XI + 6 live performance categories)
+    scored_players = ScoringEngine().score_players(
+        raw_players=raw_players,
+        schedule=schedule,
+        context=context_bundle,
+        press_by_key=press_result.press_by_key,
+        teams=teams_briefings,
+        now_utc=now_utc,
     )
 
     # 9. Strict Pydantic v2 validation of complete output
@@ -355,8 +367,17 @@ def run_pipeline(
     size_bytes = _atomic_write_json(dataset, output_path)
     elapsed = time.monotonic() - started_at
 
-    # 11. Diagnostic summary + live player & team proofs read directly back from output_path
-    _print_diagnostic_summary(output_path, size_bytes, elapsed, all_warnings)
+    # 11. Diagnostic summary + live player, press & team proofs read directly back from output_path
+    predicted_xi_counts = Counter(p.predicted_xi_status for p in raw_players)
+    _print_diagnostic_summary(
+        output_path=output_path,
+        size_bytes=size_bytes,
+        elapsed_sec=elapsed,
+        warnings=all_warnings,
+        press_bundle=press_bundle,
+        predicted_xi_counts=predicted_xi_counts,
+        used_gemini=press_result.used_gemini,
+    )
     return dataset
 
 
@@ -365,6 +386,9 @@ def _print_diagnostic_summary(
     size_bytes: int,
     elapsed_sec: float,
     warnings: list[str],
+    press_bundle: PressBundle | None = None,
+    predicted_xi_counts: Counter[str] | None = None,
+    used_gemini: bool = False,
 ) -> None:
     saved = json.loads(output_path.read_text(encoding="utf-8"))
     players = saved["players"]
@@ -450,42 +474,74 @@ def _print_diagnostic_summary(
         )
         print(f"      Physical        : {ph}")
 
-    # Teams Briefing Summary & 2 real clubs directly from public/players_data.json
+    # Teams Briefing Summary & 3 absence examples + 2 real clubs directly from public/players_data.json
     teams_map = saved.get("teams") or {}
     teams_with_last = sum(1 for t in teams_map.values() if t.get("last_match") is not None)
-    all_unavail = [u for t in teams_map.values() for u in (t.get("unavailable_players") or [])]
-    susp_count = sum(1 for u in all_unavail if u.get("type") == "SUSPENDED")
-    inj_count = sum(1 for u in all_unavail if u.get("type") == "INJURED")
+    all_unavail = [
+        (t["team_short"], u)
+        for t in teams_map.values()
+        for u in (t.get("unavailable_players") or [])
+    ]
+    susp_count = sum(1 for _, u in all_unavail if u.get("type") == "SUSPENDED")
+    inj_count = sum(1 for _, u in all_unavail if u.get("type") == "INJURED")
 
     print("\n  Vereins-Briefings (`teams`):")
     print(
         f"    - Vereine gesamt  : {len(teams_map)} | Mit letztem Pflichtspiel: {teams_with_last}/{len(teams_map)}"
     )
     print(
-        f"    - Ausfälle gesamt : {len(all_unavail)} Spieler (SUSPENDED={susp_count}, INJURED={inj_count})"
+        f"    - Ausfälle gesamt : {len(all_unavail)} Spieler (INJURED={inj_count}, SUSPENDED={susp_count})"
     )
 
-    sample_teams = sorted(
-        teams_map.values(),
-        key=lambda t: (len(t.get("unavailable_players") or []) > 0, t.get("last_match") is not None, t.get("team", "")),
-        reverse=True,
-    )[:2]
-    print("\n  Live-Beweis — 2 Vereine direkt aus public/players_data.json:")
-    for idx, t in enumerate(sample_teams, start=1):
-        lm = t.get("last_match")
-        unav = t.get("unavailable_players") or []
-        lm_str = (
-            f"{lm['date']} | {lm['competition']} | {'H' if lm['is_home'] else 'A'} vs. {lm['opponent']} "
-            f"({lm['result'] or 'o. Erg.'})"
-            if lm
-            else "None"
-        )
-        print(f"  [{idx}] {t['team']} ({t['team_short']})")
-        print(f"      last_match          : {lm_str}")
-        print(f"      unavailable_players : {len(unav)} Einträge")
-        for u in unav[:5]:
+    # 3 example translated absences (prioritizing at least 1 SUSPENDED + 2 INJURED with German labels)
+    susp_examples = [(ts, u) for ts, u in all_unavail if u.get("type") == "SUSPENDED"][:1]
+    inj_examples = [
+        (ts, u)
+        for ts, u in all_unavail
+        if u.get("type") == "INJURED" and u.get("reason") not in ("Verletzt", "")
+    ][:2]
+    absence_samples = (susp_examples + inj_examples)[:3]
+    if absence_samples:
+        print("    - 3 Beispiel-Ausfälle (deutsch lokalisiert):")
+        for ts, u in absence_samples:
             ret = f" | Rückkehr: {u['expected_return']}" if u.get("expected_return") else ""
-            print(f"        - [{u['type']}] {u['name']} ({u['position'] or '?'}) — {u['reason']}{ret}")
+            print(f"      * [{u['type']}] {u['name']} ({ts}, {u['position'] or '?'}) — {u['reason']}{ret}")
+
+    # Predicted XI diagnostics
+    xi = predicted_xi_counts or Counter()
+    print("\n  FotMob Predicted XI (internes Signal):")
+    print(
+        f"    - STARTER={xi.get('STARTER', 0)} | BENCH={xi.get('BENCH', 0)} | UNKNOWN={xi.get('UNKNOWN', 0)}"
+    )
+
+    # Press & YouTube PK diagnostics
+    players_with_press = [p for p in players if p.get("press")]
+    total_press_entries = sum(len(p.get("press") or []) for p in players_with_press)
+    print("\n  Presse-, News- & YouTube-PK-Analyse:")
+    if press_bundle is not None:
+        print(
+            f"    - RSS-Artikel     : {press_bundle.rss_article_count} geladen "
+            f"({press_bundle.article_bodies_fetched} Volltexte extrahiert)"
+        )
+        print(
+            f"    - YouTube-PKs     : {press_bundle.youtube_pk_videos_found} PK-Videos gefunden, "
+            f"{press_bundle.youtube_pk_transcripts_loaded} deutsche Transkripte geladen"
+        )
+    print(
+        f"    - Spieler mit PK/News : {len(players_with_press)}/{total} Spieler "
+        f"({total_press_entries} Einträge gesamt | Modus: {'Gemini 2.5 Flash' if used_gemini else 'Deterministischer Fallback'})"
+    )
+    for sp in players_with_press[:3]:
+        first_q = sp["press"][0]
+        print(
+            f"      * {sp['name']} ({sp['team_short']}): [{first_q['sentiment']}] "
+            f"{first_q['source']} ({first_q['date']}) — {first_q['bullet']}"
+        )
+
+    print(
+        f"\n  Schema & Größe: Pydantic v2 VALIDE | {size_bytes / 1024:.1f} KB "
+        f"({'< 3 MB OK' if size_bytes < 3_145_728 else 'ÜBER 3 MB!'})"
+    )
 
     if warnings:
         print(f"\n  Hinweise / Graceful Degradation ({len(warnings)}):")

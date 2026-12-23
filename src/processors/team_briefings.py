@@ -16,27 +16,21 @@ from src.models import (
     TeamUnavailablePlayer,
 )
 from src.utils.matching import normalize_ascii_simple, normalize_name
+from src.utils.translations import translate_absence_reason, translate_expected_return
 
 _VERLETZT_WRAPPER_RE = re.compile(r"^verletzt\s*\((.+)\)$", re.IGNORECASE)
 
 
 def _clean_reason(raw_status: str) -> str:
-    cleaned = raw_status.strip()
-    if not cleaned:
-        return "Verletzt"
+    cleaned = translate_absence_reason(raw_status)
     m = _VERLETZT_WRAPPER_RE.match(cleaned)
     if m and m.group(1).strip():
-        return m.group(1).strip()
+        return translate_absence_reason(m.group(1).strip())
     return cleaned
 
 
 def _clean_expected_return(raw_return: str | None) -> str | None:
-    if not raw_return:
-        return None
-    cleaned = raw_return.strip()
-    if not cleaned or cleaned.lower() in {"unbekannt", "unknown", "tbd", "-"}:
-        return None
-    return cleaned
+    return translate_expected_return(raw_return, none_if_unknown=True)
 
 
 def deduplicate_unavailable_players(

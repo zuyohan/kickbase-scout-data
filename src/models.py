@@ -15,6 +15,7 @@ LuckStatus = Literal["OVERPERFORMING", "FAIR", "UNDERPERFORMING"]
 PressSentiment = Literal["POSITIVE", "NEUTRAL", "WARNING"]
 PerformanceDataSource = Literal["fotmob", "mixed", "fallback"]
 UnavailableType = Literal["INJURED", "SUSPENDED"]
+PredictedXiStatus = Literal["STARTER", "BENCH", "UNKNOWN"]
 
 
 def _ensure_finite(value: float, digits: int = 2) -> float:
@@ -368,6 +369,7 @@ class RawPlayerStats:
     injury_status: str | None = None
     injury_return: str | None = None
     suspension_status: str | None = None
+    predicted_xi_status: PredictedXiStatus = "UNKNOWN"
     recent_appearances: list[PlayerAppearance] = field(default_factory=list)
     data_source: str = "fotmob"
     performance_source: PerformanceDataSource = "fallback"
@@ -382,6 +384,7 @@ class NewsArticle:
     summary: str
     url: str = ""
     team_short_hint: str | None = None
+    team_short_hints: list[str] = field(default_factory=list)
     is_press_conference: bool = False
 
 

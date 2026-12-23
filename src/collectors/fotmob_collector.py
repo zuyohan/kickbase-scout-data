@@ -51,6 +51,7 @@ from src.models import (
     ShootingDetails,
 )
 from src.utils.matching import player_match_key, resolve_team
+from src.utils.translations import translate_absence_reason, translate_expected_return
 
 logger = logging.getLogger(__name__)
 
@@ -266,104 +267,6 @@ def _map_fotmob_position_codes(codes: list[int] | None) -> Position:
     return "MF"
 
 
-_MONTH_DE: dict[str, str] = {
-    "january": "Januar",
-    "february": "Februar",
-    "march": "März",
-    "april": "April",
-    "may": "Mai",
-    "june": "Juni",
-    "july": "Juli",
-    "august": "August",
-    "september": "September",
-    "october": "Oktober",
-    "november": "November",
-    "december": "Dezember",
-}
-
-_FOTMOB_INJURY_DE: dict[str, str] = {
-    "muscle injury": "Muskelverletzung",
-    "hamstring injury": "Oberschenkelverletzung",
-    "thigh injury": "Oberschenkelverletzung",
-    "knee injury": "Knieverletzung",
-    "acl injury": "Kreuzbandriss",
-    "cruciate ligament injury": "Kreuzbandriss",
-    "foot injury": "Fußverletzung",
-    "ankle injury": "Sprunggelenksverletzung",
-    "calf injury": "Wadenverletzung",
-    "groin injury": "Adduktorenverletzung",
-    "adductor injury": "Adduktorenverletzung",
-    "back injury": "Rückenverletzung",
-    "shoulder injury": "Schulterverletzung",
-    "hip injury": "Hüftverletzung",
-    "head injury": "Kopfverletzung",
-    "concussion": "Gehirnerschütterung",
-    "illness": "Krank / Infekt",
-    "sick": "Krank / Infekt",
-    "knock": "Angeschlagen",
-    "broken leg": "Beinbruch",
-    "broken ankle": "Knöchelbruch",
-    "broken collarbone": "Schlüsselbeinbruch",
-    "broken foot": "Fußbruch",
-    "meniscus injury": "Meniskusverletzung",
-    "ligament injury": "Bänderverletzung",
-    "physical discomfort": "Körperliche Beschwerden",
-    "eye injury": "Augenverletzung",
-    "toe injury": "Zehenverletzung",
-    "tooth injury": "Zahnverletzung",
-    "achilles tendon injury": "Achillessehnenverletzung",
-    "achilles injury": "Achillessehnenverletzung",
-    "rib injury": "Rippenverletzung",
-    "yellow card suspension": "Gelbsperre (5. Gelbe)",
-    "red card suspension": "Rotsperre",
-    "indirect red card suspension": "Gelb-Rot-Sperre",
-    "suspended": "Gesperrt",
-    "suspension": "Gesperrt",
-    "injured": "Verletzt",
-    "injury": "Verletzt",
-}
-
-
-def _localize_fotmob_reason(raw: str) -> str:
-    cleaned = raw.strip()
-    if not cleaned:
-        return "Verletzt"
-    low = cleaned.lower()
-    if low in _FOTMOB_INJURY_DE:
-        return _FOTMOB_INJURY_DE[low]
-    if "yellow card" in low and "susp" in low:
-        return "Gelbsperre (5. Gelbe)"
-    if "indirect red" in low or "second yellow" in low:
-        return "Gelb-Rot-Sperre"
-    if "red card" in low and "susp" in low:
-        return "Rotsperre"
-    if "susp" in low:
-        return "Gesperrt"
-    return cleaned
-
-
-def _localize_fotmob_return(raw: str | None) -> str | None:
-    if not raw:
-        return None
-    cleaned = raw.strip()
-    if not cleaned or cleaned.lower() in {"unknown", "unbekannt", "tbd", "-"}:
-        return None
-    out = cleaned
-    out = re.sub(r"\bEarly\b", "Anfang", out, flags=re.IGNORECASE)
-    out = re.sub(r"\bMid\b", "Mitte", out, flags=re.IGNORECASE)
-    out = re.sub(r"\bLate\b", "Ende", out, flags=re.IGNORECASE)
-    out = re.sub(r"\bAbout\b", "Ca.", out, flags=re.IGNORECASE)
-    out = re.sub(r"\bweeks\b", "Wochen", out, flags=re.IGNORECASE)
-    out = re.sub(r"\bweek\b", "Woche", out, flags=re.IGNORECASE)
-    out = re.sub(r"\bdays\b", "Tage", out, flags=re.IGNORECASE)
-    out = re.sub(r"\bmonths\b", "Monate", out, flags=re.IGNORECASE)
-    out = re.sub(r"\bDoubtful\b", "Fraglich", out, flags=re.IGNORECASE)
-    out = re.sub(r"\bA few\b", "Wenige", out, flags=re.IGNORECASE)
-    for en, de in _MONTH_DE.items():
-        out = re.sub(rf"\b{en}\b", de, out, flags=re.IGNORECASE)
-    return out
-
-
 def _extract_next_data(html: str) -> dict[str, Any] | None:
     m = _NEXT_DATA_RE.search(html)
     if not m:
@@ -390,14 +293,14 @@ def parse_fotmob_player_page_data(
     # Optional injury / suspension information directly from FotMob player profile
     inj = player_data.get("injuryInformation")
     if isinstance(inj, dict) and inj.get("name"):
-        reason = _localize_fotmob_reason(str(inj.get("name")))
+        reason = translate_absence_reason(str(inj.get("name")))
         ret = inj.get("expectedReturn")
         ret_raw: str | None = None
         if isinstance(ret, dict):
             ret_raw = str(ret.get("expectedReturnFallback") or "").strip() or None
         elif isinstance(ret, str) and ret.strip():
             ret_raw = ret.strip()
-        localized_ret = _localize_fotmob_return(ret_raw)
+        localized_ret = translate_expected_return(ret_raw, none_if_unknown=True)
         if any(tok in reason.lower() for tok in ("sperre", "gesperrt", "susp")):
             base_record.suspension_status = reason
         else:
@@ -606,6 +509,135 @@ def parse_fotmob_player_page_data(
     return True
 
 
+def _flatten_lineup_players(raw_collection: Any) -> list[dict[str, Any]]:
+    """Flatten FotMob lineup entries (handles both flat lists and nested formation rows)."""
+    found: list[dict[str, Any]] = []
+    if not isinstance(raw_collection, list):
+        return found
+    for item in raw_collection:
+        if isinstance(item, dict):
+            found.append(item)
+        elif isinstance(item, list):
+            found.extend(_flatten_lineup_players(item))
+    return found
+
+
+def parse_fotmob_match_preview_lineup(
+    match_page_props: dict[str, Any],
+    players_by_id: dict[int, RawPlayerStats],
+    players_by_key: dict[str, RawPlayerStats],
+) -> tuple[int, int, int]:
+    """
+    Extract upcoming-match unavailable players (`injury` & `suspension`) AND
+    Predicted XI (`STARTER` / `BENCH`) from a FotMob match preview page (`pageProps`).
+    Updates `players_by_id` / `players_by_key` in place.
+    Returns `(suspensions_applied, starters_applied, bench_applied)`.
+    """
+    if not isinstance(match_page_props, dict):
+        return 0, 0, 0
+
+    content = match_page_props.get("content") or {}
+    if not isinstance(content, dict):
+        return 0, 0, 0
+
+    lineup = (
+        content.get("lineup")
+        or content.get("expectedLineups")
+        or content.get("predictedLineup")
+        or {}
+    )
+    if not isinstance(lineup, dict):
+        return 0, 0, 0
+
+    susp_count = 0
+    starters_count = 0
+    bench_count = 0
+
+    def _find_player(entry: dict[str, Any], team_short: str) -> RawPlayerStats | None:
+        pid = _parse_int_value(entry.get("id"))
+        if pid and pid in players_by_id:
+            return players_by_id[pid]
+        name = str(entry.get("name") or "").strip()
+        if name:
+            return players_by_key.get(player_match_key(name, team_short))
+        return None
+
+    for side_key in ("homeTeam", "awayTeam"):
+        team_obj = lineup.get(side_key)
+        if not isinstance(team_obj, dict):
+            continue
+        team_raw_name = str(team_obj.get("name") or "").strip()
+        if not team_raw_name:
+            continue
+        team_canonical, team_short = resolve_team(team_raw_name)
+
+        # 1. Predicted / confirmed starters
+        starters_raw = team_obj.get("starters") or team_obj.get("predictedStarters") or []
+        for entry in _flatten_lineup_players(starters_raw):
+            rec = _find_player(entry, team_short)
+            if rec is not None:
+                rec.predicted_xi_status = "STARTER"
+                starters_count += 1
+
+        # 2. Predicted / confirmed bench
+        subs_raw = team_obj.get("subs") or team_obj.get("bench") or team_obj.get("substitutes") or []
+        for entry in _flatten_lineup_players(subs_raw):
+            rec = _find_player(entry, team_short)
+            if rec is not None and rec.predicted_xi_status != "STARTER":
+                rec.predicted_xi_status = "BENCH"
+                bench_count += 1
+
+        # 3. Unavailable players (both suspensions & injuries!)
+        unavail_raw = team_obj.get("unavailable") or []
+        for entry in _flatten_lineup_players(unavail_raw):
+            unav_info = entry.get("unavailability") if isinstance(entry.get("unavailability"), dict) else {}
+            u_type_raw = str(unav_info.get("type") or "").strip().lower()
+            exp_return = translate_expected_return(
+                str(unav_info.get("expectedReturn") or "").strip() or None,
+                none_if_unknown=True,
+            )
+
+            rec = _find_player(entry, team_short)
+            if rec is None:
+                # Create a lightweight squad stub if a youth/reserve suspended or injured player wasn't in squad list
+                pid = _parse_int_value(entry.get("id"))
+                p_name = str(entry.get("name") or "").strip()
+                if not p_name:
+                    continue
+                rec = RawPlayerStats(
+                    name=p_name,
+                    team=team_canonical,
+                    team_short=team_short,
+                    position="MF",
+                    fotmob_id=pid,
+                    data_source="fotmob",
+                    performance_source="fotmob",
+                    performance_details=PerformanceDetails(),
+                )
+                if pid:
+                    players_by_id[pid] = rec
+                players_by_key[player_match_key(p_name, team_short)] = rec
+
+            if "susp" in u_type_raw or "card" in u_type_raw:
+                susp_count += 1
+                if not rec.suspension_status:
+                    raw_reason = str(unav_info.get("reason") or unav_info.get("type") or "Suspended")
+                    localized = translate_absence_reason(raw_reason)
+                    if localized == "Gesperrt" and rec.yellow_cards in (5, 10, 15):
+                        localized = "Gelbsperre"
+                    rec.suspension_status = localized
+                if not rec.injury_return:
+                    rec.injury_return = exp_return or "Nächstes Spiel"
+            else:
+                if not rec.injury_status:
+                    raw_reason = str(unav_info.get("reason") or unav_info.get("type") or "Injured")
+                    rec.injury_status = translate_absence_reason(raw_reason)
+                if exp_return and not rec.injury_return:
+                    rec.injury_return = exp_return
+
+    return susp_count, starters_count, bench_count
+
+
 class FotMobCollector:
     """Live dynamic Bundesliga collector powered by FotMob public SSR pages + open CDN JSONs."""
 
@@ -713,6 +745,40 @@ class FotMobCollector:
                     warnings.append(f"FotMob Kader {t_name} ({t_id}) fehlgeschlagen: {exc}")
 
         logger.info("FotMob Kader-Abruf abgeschlossen: %d Bundesligaspieler gefunden.", len(players_by_id))
+
+        # 2b. Fetch upcoming Bundesliga matchday previews (9 matches = all 18 clubs) for suspensions + Predicted XI
+        players_by_key: dict[str, RawPlayerStats] = {
+            player_match_key(rec.name, rec.team_short): rec for rec in players_by_id.values()
+        }
+        preview_urls = self._extract_next_round_match_urls(page_props)
+        if preview_urls:
+            total_susp = 0
+            total_starters = 0
+            total_bench = 0
+            with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+                preview_futures = {
+                    pool.submit(self._fetch_match_preview, m_url): m_url for m_url in preview_urls
+                }
+                for fut in as_completed(preview_futures):
+                    m_url = preview_futures[fut]
+                    try:
+                        m_props = fut.result()
+                        if m_props:
+                            sc, stc, bc = parse_fotmob_match_preview_lineup(
+                                m_props, players_by_id, players_by_key
+                            )
+                            total_susp += sc
+                            total_starters += stc
+                            total_bench += bc
+                    except Exception as exc:
+                        logger.debug("FotMob Spielvorschau %s fehlgeschlagen: %s", m_url, exc)
+            logger.info(
+                "FotMob Spieltags-Vorschauen (%d Spiele): %d Sperren, %d Predicted-XI Starter, %d Bank.",
+                len(preview_urls),
+                total_susp,
+                total_starters,
+                total_bench,
+            )
 
         # 3. Fetch fast league-wide CDN stat boards (identifies all players with >0 mins + backup totals)
         active_ids: set[int] = set()
@@ -822,6 +888,38 @@ class FotMobCollector:
                     boards[name] = url
         return boards
 
+    def _extract_next_round_match_urls(self, page_props: dict[str, Any]) -> list[str]:
+        """Extract page URLs for all 9 upcoming Bundesliga matches of the next unplayed matchday."""
+        fixtures = page_props.get("fixtures") or {}
+        all_matches = fixtures.get("allMatches") if isinstance(fixtures, dict) else []
+        if not isinstance(all_matches, list):
+            return []
+
+        unplayed = [
+            m
+            for m in all_matches
+            if isinstance(m, dict)
+            and not (m.get("status") or {}).get("finished")
+            and not (m.get("status") or {}).get("cancelled")
+            and m.get("pageUrl")
+        ]
+        if not unplayed:
+            return []
+
+        next_round = unplayed[0].get("round")
+        round_matches = [m for m in unplayed if m.get("round") == next_round] if next_round is not None else unplayed[:9]
+        return [f"{FOTMOB_BASE_URL}{str(m['pageUrl']).strip()}" for m in round_matches[:9]]
+
+    def _fetch_match_preview(self, url: str) -> dict[str, Any] | None:
+        html = self._get_text(url)
+        if not html:
+            return None
+        nd = _extract_next_data(html)
+        if not nd:
+            return None
+        pp = nd.get("props", {}).get("pageProps")
+        return pp if isinstance(pp, dict) else None
+
     def _fetch_team_squad(
         self, team_id: int, team_raw_name: str, overview_page_url: str
     ) -> list[RawPlayerStats]:
@@ -874,7 +972,7 @@ class FotMobCollector:
                     inj_obj = member.get("injury") if isinstance(member.get("injury"), dict) else {}
                     squad_inj_status = "Verletzt"
                     exp_raw = str(inj_obj.get("expectedReturn") or "").strip() or None
-                    squad_inj_return = _localize_fotmob_return(exp_raw)
+                    squad_inj_return = translate_expected_return(exp_raw, none_if_unknown=True)
 
                 records.append(
                     RawPlayerStats(

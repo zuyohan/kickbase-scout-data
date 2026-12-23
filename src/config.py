@@ -83,26 +83,72 @@ VERDICT_THRESHOLDS = {
     "watch": 50,
 }
 
-# Free German Bundesliga RSS feeds (verified public feeds)
+# Free German Bundesliga RSS feeds (verified HTTP 200 public feeds)
 RSS_FEEDS: tuple[tuple[str, str], ...] = (
     ("Kicker", "https://newsfeed.kicker.de/news/bundesliga"),
     ("Sportschau", "https://www.sportschau.de/fussball/bundesliga/index~rss2.xml"),
     ("Sportschau", "https://www.sportschau.de/fussball/index~rss2.xml"),
     ("Transfermarkt", "https://www.transfermarkt.de/rss/news"),
-    ("Sport1", "https://www.sport1.de/news.rss"),
+    ("ran.de", "https://www.ran.de/feeds/rss/fussball/bundesliga"),
+    ("90min", "https://www.90min.de/posts.rss"),
 )
 
-# Optional official Bundesliga club YouTube channels (for public RSS + PK transcript checks)
+# Verified official YouTube channel IDs for all 1. Bundesliga & typical 2. Bundesliga clubs
+# (verified against https://www.youtube.com/feeds/videos.xml?channel_id=<ID>)
 CLUB_YOUTUBE_CHANNELS: dict[str, str] = {
-    "FCB": "UCZkcxFIsqW5htimoUQKA0iA",
-    "BVB": "UCK8rTOPTz-09p2lF9gK1y8Q",
-    "B04": "UCSM2_67pW2iW4n2K9wY3B0Q",
-    "RBL": "UCkZwB4IGoNBv1g2K5w6S9Wg",
-    "SGE": "UC5V3cR3J2gF4k9K3B8cW3mA",
-    "VFB": "UC3c1zN0hG3c8uK2fR8q2tLA",
-    "SCF": "UCv9P5c6Q1R8x0vF4n2t7q9A",
-    "SVW": "UCd1lK2m5X8r0yF4p6N3s9LA",
-    "BMG": "UCb3pF2n7H6c1xK8q4R2t5PA",
+    "FCB": "UCZkcxFIsqW5htimoUQKA0iA",  # FC Bayern München
+    "BVB": "UCK8rTVgp3-MebXkmeJcQb1Q",  # Borussia Dortmund
+    "B04": "UCSMZmPVql528Cph9WPvt0GA",  # Bayer 04 Leverkusen
+    "RBL": "UCkZwB4IGoNBvRmVT2gaO4XA",  # RB Leipzig
+    "VFB": "UCNjHTx_URHNiZvjW-uzIf4Q",  # VfB Stuttgart
+    "SGE": "UCDFp4bscTFm8hYxCBx-tIXg",  # Eintracht Frankfurt
+    "SCF": "UC_atVJpGbIdjIa9OC6E3yJA",  # SC Freiburg
+    "BMG": "UCcAV1UxgHz4czIBJp9zwNyg",  # Borussia Mönchengladbach
+    "SVW": "UCdjedrfgyFQEkqbkq1DJf3w",  # SV Werder Bremen
+    "TSG": "UCYnzpk_ECf4E2QWc9DBWjBQ",  # TSG Hoffenheim
+    "M05": "UCMT1hwsDgOEMhS2dIfD3e6A",  # 1. FSV Mainz 05
+    "FCA": "UCMH-8bjKSpk1eNVwN2U8VLA",  # FC Augsburg
+    "FCU": "UCexHeD0RsxZFZoKLhhR_IUQ",  # 1. FC Union Berlin
+    "WOB": "UCfdfDFNp50xLjAjD0TKOa4g",  # VfL Wolfsburg
+    "KOE": "UCQZhvmm636X6I5rrnLFBp1w",  # 1. FC Köln
+    "HSV": "UCUegZz1N_lW_5mKORkYykCw",  # Hamburger SV
+    "S04": "UCEa_Oh2Ut2G05AGue5QNUzA",  # FC Schalke 04
+    "SCP": "UC-7BCMDgIT65THho_ZBXtTw",  # SC Paderborn 07
+    "ELV": "UCCKh_CjS8h8LoisKS-AIehQ",  # SV 07 Elversberg
+    "HDH": "UCa3-PdvjgmAb5gBKAMfBHJA",  # 1. FC Heidenheim
+    "STP": "UCmjYwKDykQSA9VtqaT-OVdA",  # FC St. Pauli
+    "BOC": "UCosWpaTY6_EXtb7OXf8HrhQ",  # VfL Bochum
+    "KSV": "UCTjC3TYAW7ilfryQ9Omn6TA",  # Holstein Kiel
+    "F95": "UCQTvf-w4e_3XXIMd2LdDEdA",  # Fortuna Düsseldorf
+    "BSC": "UCfCZ5o5wnlevqc7O1g1CP6Q",  # Hertha BSC
+    "FCN": "UCFWLmp622TIINSPFiv1ivsQ",  # 1. FC Nürnberg
+}
+
+# Additional German club nicknames/cities used for club-level RSS matching
+CLUB_NICKNAMES: dict[str, tuple[str, ...]] = {
+    "FCB": ("rekordmeister", "münchner", "muenchner", "säbener", "saebener"),
+    "BVB": ("schwarzgelb", "schwarz-gelb", "westfalen", "borussen"),
+    "B04": ("werkself", "rheinländer"),
+    "RBL": ("sachsen", "rote bullen"),
+    "VFB": ("schwaben", "brustring"),
+    "SGE": ("adlerträger", "adlertraeger", "hessen"),
+    "SCF": ("breisgauer", "sport-club", "sportclub"),
+    "BMG": ("fohlen", "fohlenelf", "niederrhein"),
+    "SVW": ("grün-weiß", "gruen-weiss", "hanseaten", "osterdeich"),
+    "TSG": ("kraichgauer", "sinsheim"),
+    "M05": ("nullfünfer", "nullfuenfer", "rheinhessen"),
+    "FCA": ("fuggerstädter", "fuggerstaedter"),
+    "FCU": ("eiserne", "köpenick", "koepenick", "alte försterei"),
+    "WOB": ("wölfe", "woelfe", "autostadt"),
+    "KOE": ("geißböcke", "geissboecke", "effzeh", "domstädter"),
+    "HSV": ("rothosen", "volkspark"),
+    "S04": ("knappen", "königsblau", "koenigsblau", "gelsenkirchen"),
+    "SCP": ("ostwestfalen", "paderborner"),
+    "ELV": ("saarländer", "saarlaender", "elversberger"),
+    "HDH": ("brenz", "heidenheimer", "schlossberg"),
+    "STP": ("kiezkicker", "millerntor"),
+    "BOC": ("ruhrpott", "castroper"),
+    "KSV": ("störche", "stoerche"),
 }
 
 

@@ -30,6 +30,7 @@ from src.utils.matching import (
     player_match_key,
     resolve_team,
 )
+from src.utils.translations import translate_absence_reason, translate_expected_return
 
 logger = logging.getLogger(__name__)
 
@@ -215,6 +216,7 @@ class ContextCollector:
         self,
         players: list[RawPlayerStats],
         articles: list[NewsArticle],
+        extra_absences: list[InjuryEntry] | None = None,
     ) -> ContextBundle:
         overrides = load_manual_overrides(self.overrides_path)
         injuries_by_key: dict[str, InjuryEntry] = {}
@@ -227,20 +229,21 @@ class ContextCollector:
                     name=p.name,
                     team_short=p.team_short,
                     position=p.position,
-                    status=p.suspension_status,
-                    expected_return="Nächster Spieltag",
+                    status=translate_absence_reason(p.suspension_status),
+                    expected_return=translate_expected_return(p.injury_return or "Nächstes Spiel") or "Nächstes Spiel",
                     source=p.data_source,
                     unavailable_type="SUSPENDED",
                 )
             elif p.injury_status:
+                translated_status = translate_absence_reason(p.injury_status)
                 injuries_by_key[key] = InjuryEntry(
                     name=p.name,
                     team_short=p.team_short,
                     position=p.position,
-                    status=p.injury_status,
-                    expected_return=p.injury_return or "Unbekannt",
+                    status=translated_status,
+                    expected_return=translate_expected_return(p.injury_return) or "Unbekannt",
                     source=p.data_source,
-                    unavailable_type=classify_unavailable_type(p.injury_status),
+                    unavailable_type=classify_unavailable_type(translated_status),
                 )
 
         # 2. RSS / Press Conference injury & suspension extraction
@@ -261,6 +264,9 @@ class ContextCollector:
             text_norm = normalize_name(combined_text)
             text_simple = normalize_ascii_simple(combined_text)
             expected_return = _detect_expected_return(combined_text)
+            art_teams = set(art.team_short_hints)
+            if art.team_short_hint:
+                art_teams.add(art.team_short_hint)
 
             for p in players:
                 full_norm = normalize_name(p.name)
@@ -275,7 +281,7 @@ class ContextCollector:
                     and surname not in _AMBIGUOUS_SURNAMES
                     and re.search(rf"\b{re.escape(surname)}\b", text_norm)
                     and (
-                        art.team_short_hint == p.team_short
+                        p.team_short in art_teams
                         or _article_mentions_club(text_norm, p.team_short)
                     )
                 ):
@@ -292,11 +298,64 @@ class ContextCollector:
                             name=p.name,
                             team_short=p.team_short,
                             position=p.position,
-                            status=status,
-                            expected_return=expected_return,
+                            status=translate_absence_reason(status),
+                            expected_return=translate_expected_return(expected_return) or "Unbekannt",
                             source=art.source,
                             unavailable_type=u_type,
                         )
+
+        # 2b. Freshly detected absences from AI PressAnalyzer (Gemini)
+        if extra_absences:
+            for extra in extra_absences:
+                key = player_match_key(extra.name, extra.team_short)
+                pos = extra.position
+                if pos is None:
+                    for p in players:
+                        if player_match_key(p.name, p.team_short) == key:
+                            pos = p.position
+                            break
+                translated_status = translate_absence_reason(extra.status)
+                translated_ret = translate_expected_return(extra.expected_return) or "Unbekannt"
+                existing_entry = injuries_by_key.get(key)
+                if existing_entry is None:
+                    injuries_by_key[key] = InjuryEntry(
+                        name=extra.name,
+                        team_short=extra.team_short,
+                        position=pos,
+                        status=translated_status,
+                        expected_return=translated_ret,
+                        source=extra.source,
+                        unavailable_type=extra.unavailable_type,
+                    )
+                else:
+                    # Upgrade generic "Verletzt" or promote to SUSPENDED if newly confirmed
+                    winner_type = (
+                        "SUSPENDED"
+                        if (existing_entry.unavailable_type == "SUSPENDED" or extra.unavailable_type == "SUSPENDED")
+                        else "INJURED"
+                    )
+                    winner_status = (
+                        translated_status
+                        if (
+                            existing_entry.status.lower() in {"verletzt", "gesperrt"}
+                            or (extra.unavailable_type == "SUSPENDED" and existing_entry.unavailable_type != "SUSPENDED")
+                        )
+                        else existing_entry.status
+                    )
+                    winner_ret = (
+                        translated_ret
+                        if existing_entry.expected_return.lower() in {"unbekannt", ""}
+                        else existing_entry.expected_return
+                    )
+                    injuries_by_key[key] = InjuryEntry(
+                        name=existing_entry.name,
+                        team_short=existing_entry.team_short,
+                        position=existing_entry.position or pos,
+                        status=winner_status,
+                        expected_return=winner_ret,
+                        source=existing_entry.source,
+                        unavailable_type=winner_type,
+                    )
 
         # 3. Manual overrides (highest priority)
         for manual in overrides.injured_players:
@@ -312,8 +371,8 @@ class ContextCollector:
                 name=manual.name,
                 team_short=manual.team_short,
                 position=pos,
-                status=manual.status,
-                expected_return=manual.expected_return,
+                status=translate_absence_reason(manual.status),
+                expected_return=translate_expected_return(manual.expected_return) or "Unbekannt",
                 source="manual",
                 unavailable_type=manual.unavailable_type,
             )
