@@ -1,10 +1,10 @@
 """
-Bundesliga player statistics collector.
+Fallback Bundesliga player statistics & multi-competition match-boxscore collector.
 
-Primary source: Understat (`https://understat.com/league/Bundesliga/<season>`).
-Graceful live fallback: ESPN public Bundesliga API (`ger.1` rosters + recent match boxscores)
-whenever Understat is temporarily in maintenance or throttled — guarantees 100% live,
-current-season Bundesliga players across all 18 clubs without any API keys.
+- Primary fallback: Understat (`https://understat.com/league/Bundesliga/<season>`)
+- Secondary fallback + exact recent multi-competition match minutes: ESPN public Bundesliga API
+- Strictly NO invented/estimated stat fields: any metric not genuinely returned by the live
+  source stays `None` (`null`) in `PerformanceDetails`.
 """
 
 from __future__ import annotations
@@ -26,7 +26,17 @@ from src.config import (
     UNDERSTAT_BASE_URL,
     detect_current_season,
 )
-from src.models import PlayerAppearance, Position, RawPlayerStats
+from src.models import (
+    DefendingDetails,
+    DisciplineDetails,
+    PassingDetails,
+    PerformanceDetails,
+    PlayerAppearance,
+    Position,
+    PossessionDetails,
+    RawPlayerStats,
+    ShootingDetails,
+)
 from src.utils.matching import player_match_key, resolve_team
 
 logger = logging.getLogger(__name__)
@@ -87,7 +97,7 @@ def _normalize_espn_comp(raw: str) -> str:
 
 
 class StatsCollector:
-    """Collects current-season Bundesliga player stats and recent match appearances."""
+    """Collects Understat / ESPN fallback stats and recent multi-competition match boxscores."""
 
     def __init__(self, client: httpx.Client | None = None) -> None:
         self._owns_client = client is None
@@ -105,35 +115,30 @@ class StatsCollector:
         self,
         season: int | None = None,
         now_utc: datetime | None = None,
+        include_understat: bool = True,
     ) -> tuple[list[RawPlayerStats], list[str]]:
         target_season = season or detect_current_season()
         ref_now = now_utc or datetime.now(timezone.utc)
         warnings: list[str] = []
 
-        # 1. Primary: Understat
-        players = self._collect_from_understat(target_season, ref_now, warnings)
-        if len(players) >= 150:
-            logger.info("Understat erfolgreich geladen: %d Spieler (Saison %s).", len(players), target_season)
-            return players, warnings
+        # 1. Understat (real xG/xA/key_passes/shots/cards when online)
+        if include_understat:
+            players = self._collect_from_understat(target_season, ref_now, warnings)
+            if len(players) >= 150:
+                logger.info("Understat erfolgreich geladen: %d Spieler (Saison %s).", len(players), target_season)
+                return players, warnings
 
-        # 2. Graceful Live Fallback: ESPN Public Bundesliga API (18 rosters + recent match boxscores)
-        logger.warning(
-            "Understat lieferte keine aktuellen Spielerdaten (Saison %s) — wechsle auf Live-Fallback ESPN Bundesliga API.",
-            target_season,
-        )
-        warnings.append(
-            f"Understat ({target_season}) war nicht verfügbar (Wartung/Fehler) — Live-Daten über ESPN Bundesliga API bezogen."
-        )
+        # 2. ESPN Public Bundesliga API (18 rosters + exact recent match boxscores across all competitions)
         espn_players = self._collect_from_espn(ref_now, warnings)
         if espn_players:
-            logger.info("ESPN Live-Fallback erfolgreich: %d Bundesliga-Spieler geladen.", len(espn_players))
+            logger.info("ESPN Live-Daten & Boxscores geladen: %d Bundesliga-Spieler.", len(espn_players))
             return espn_players, warnings
 
-        warnings.append("Weder Understat noch ESPN lieferten Spielerdaten.")
+        warnings.append("Weder Understat noch ESPN lieferten Fallback-Spielerdaten.")
         return [], warnings
 
     # ------------------------------------------------------------------
-    # Primary Source: Understat
+    # Understat (real live xG/xA/shots/key_passes/cards, honest None for missing)
     # ------------------------------------------------------------------
 
     def _collect_from_understat(
@@ -145,7 +150,6 @@ class StatsCollector:
         raw_players: list[dict[str, Any]] = []
         raw_dates: list[dict[str, Any]] = []
 
-        # Attempt A: Understat league HTML page with embedded JSON.parse('...')
         league_url = f"{UNDERSTAT_BASE_URL}/league/Bundesliga/{season}"
         try:
             resp = self.client.get(league_url)
@@ -163,11 +167,10 @@ class StatsCollector:
                     if isinstance(parsed_d, list):
                         raw_dates = parsed_d
             elif resp.status_code == 200 and "We will come back soon" in resp.text:
-                logger.warning("Understat zeigt aktuell Wartungsseite ('We will come back soon').")
+                logger.info("Understat zeigt aktuell Wartungsseite ('We will come back soon').")
         except Exception as exc:
-            logger.warning("Understat HTML-Abruf fehlgeschlagen: %s", exc)
+            logger.debug("Understat HTML-Abruf fehlgeschlagen: %s", exc)
 
-        # Attempt B: Understat AJAX endpoint if HTML did not contain embedded playersData
         if not raw_players:
             ajax_url = f"{UNDERSTAT_BASE_URL}/getLeagueData/Bundesliga/{season}"
             try:
@@ -187,7 +190,7 @@ class StatsCollector:
                         raw_players = payload["players"]
                         raw_dates = payload.get("dates") or []
             except Exception as exc:
-                logger.warning("Understat AJAX-Abruf fehlgeschlagen: %s", exc)
+                logger.debug("Understat AJAX-Abruf fehlgeschlagen: %s", exc)
 
         if not raw_players:
             return []
@@ -202,7 +205,6 @@ class StatsCollector:
             team_raw = str(row.get("team_title") or "").strip()
             if not name or not team_raw:
                 continue
-            # Understat lists transferred players as "Team A,Team B" -> take current (latest) club
             current_team_raw = team_raw.split(",")[-1].strip()
             team_name, team_short = resolve_team(current_team_raw)
 
@@ -210,17 +212,36 @@ class StatsCollector:
             minutes = int(float(row.get("time") or 0))
             goals = int(float(row.get("goals") or 0))
             assists = int(float(row.get("assists") or 0))
-            xg = max(0.0, float(row.get("xG") or 0.0))
-            xa = max(0.0, float(row.get("xA") or 0.0))
+            xg = round(max(0.0, float(row.get("xG") or 0.0)), 2)
+            xa = round(max(0.0, float(row.get("xA") or 0.0)), 2)
+            npxg = round(max(0.0, float(row.get("npxG") or 0.0)), 2)
             shots = int(float(row.get("shots") or 0))
             key_passes = int(float(row.get("key_passes") or 0))
             yellow_cards = int(float(row.get("yellow_cards") or 0))
             red_cards = int(float(row.get("red_cards") or 0))
             npg = int(float(row.get("npg") or 0))
-            xg_buildup = max(0.0, float(row.get("xGBuildup") or 0.0))
-            xg_chain = max(0.0, float(row.get("xGChain") or 0.0))
+            xg_buildup = round(max(0.0, float(row.get("xGBuildup") or 0.0)), 2)
+            xg_chain = round(max(0.0, float(row.get("xGChain") or 0.0)), 2)
             position = _map_understat_position(str(row.get("position") or "M"))
             est_starts = min(games, round(minutes / 75.0)) if games > 0 else 0
+
+            details = PerformanceDetails(
+                shooting=ShootingDetails(
+                    goals=goals,
+                    xg=xg,
+                    non_penalty_xg=npxg,
+                    shots=shots,
+                ),
+                passing=PassingDetails(
+                    assists=assists,
+                    xa=xa,
+                    chances_created=key_passes,
+                ),
+                discipline=DisciplineDetails(
+                    yellow_cards=yellow_cards,
+                    red_cards=red_cards,
+                ),
+            )
 
             stats = RawPlayerStats(
                 name=name,
@@ -232,21 +253,22 @@ class StatsCollector:
                 minutes=minutes,
                 goals=goals,
                 assists=assists,
-                xg=round(xg, 2),
-                xa=round(xa, 2),
+                xg=xg,
+                xa=xa,
                 shots=shots,
                 key_passes=key_passes,
                 yellow_cards=yellow_cards,
                 red_cards=red_cards,
                 npg=npg,
-                xg_buildup=round(xg_buildup, 2),
-                xg_chain=round(xg_chain, 2),
+                xg_buildup=xg_buildup,
+                xg_chain=xg_chain,
                 data_source="understat",
+                performance_source="fallback",
+                performance_details=details,
             )
             players.append(stats)
             by_key[player_match_key(name, team_short)] = stats
 
-        # Optionally enrich exact recent 14-day Bundesliga match minutes from Understat match pages
         if raw_dates:
             self._enrich_understat_recent_matches(raw_dates, by_key, ref_now, warnings)
 
@@ -314,7 +336,7 @@ class StatsCollector:
                 break
 
     # ------------------------------------------------------------------
-    # Graceful Live Fallback: ESPN Public Bundesliga API
+    # ESPN Public Bundesliga API (real live basic stats + exact multi-comp boxscores)
     # ------------------------------------------------------------------
 
     def _collect_from_espn(
@@ -339,7 +361,7 @@ class StatsCollector:
         players: list[RawPlayerStats] = []
         players_by_espn_id: dict[str, RawPlayerStats] = {}
         players_by_key: dict[str, RawPlayerStats] = {}
-        espn_team_meta: list[tuple[str, str, str]] = []  # (espn_id, canonical_name, short)
+        espn_team_meta: list[tuple[str, str, str]] = []
 
         for entry in team_entries:
             team_obj = entry.get("team") or {}
@@ -392,19 +414,39 @@ class StatsCollector:
                 red_cards = int(flat_stats.get("redCards", 0))
                 saves = int(flat_stats.get("saves", 0))
                 goals_conceded = int(flat_stats.get("goalsConceded", 0))
+                fouls_committed = int(flat_stats.get("foulsCommitted", 0))
                 fouls_suffered = int(flat_stats.get("foulsSuffered", 0))
 
-                # Realistische Minuten-Schätzung aus Starts + Einwechslungen (wird durch Boxscores verfeinert)
+                # Realistisch nur wenn Einsätze vorliegen — sonst 0
                 est_minutes = starts * 80 + sub_ins * 22
                 if appearances > 0 and est_minutes == 0:
                     est_minutes = appearances * 25
 
-                # Kalibrierte xG / xA / Key-Passes Näherung aus echten Schuss-/Torschuss-/Vorlagen-Daten
-                est_xg = _estimate_xg_from_shots(shots, sot, goals, position)
-                est_xa = _estimate_xa_from_stats(assists, fouls_suffered, starts, est_minutes, position)
-                est_key_passes = _estimate_key_passes(assists, est_xa, fouls_suffered, est_minutes, position)
+                # Nur ECHTE von ESPN gelieferte Felder füllen — alles andere bleibt ehrlich None!
+                details = PerformanceDetails()
+                if appearances > 0:
+                    details = PerformanceDetails(
+                        shooting=ShootingDetails(
+                            goals=goals,
+                            shots=shots if "totalShots" in flat_stats else None,
+                            shots_on_target=sot if "shotsOnTarget" in flat_stats else None,
+                        ),
+                        passing=PassingDetails(
+                            assists=assists if "goalAssists" in flat_stats else None,
+                        ),
+                        possession=PossessionDetails(
+                            fouls_won=fouls_suffered if "foulsSuffered" in flat_stats else None,
+                        ),
+                        defending=DefendingDetails(
+                            fouls_committed=fouls_committed if "foulsCommitted" in flat_stats else None,
+                            goals_conceded_on_pitch=goals_conceded if "goalsConceded" in flat_stats else None,
+                        ),
+                        discipline=DisciplineDetails(
+                            yellow_cards=yellow_cards,
+                            red_cards=red_cards,
+                        ),
+                    )
 
-                # Strukturierte Verletzungsdaten aus ESPN Athlete-Objekt
                 inj_status: str | None = None
                 inj_return: str | None = None
                 injuries = ath.get("injuries") or []
@@ -412,8 +454,8 @@ class StatsCollector:
                     inj0 = injuries[0]
                     if isinstance(inj0, dict):
                         inj_status = str(inj0.get("status") or inj0.get("shortComment") or "Verletzt")
-                        details = inj0.get("details") or {}
-                        inj_return = str(details.get("returnDate") or "Unbekannt")
+                        details_obj = inj0.get("details") or {}
+                        inj_return = str(details_obj.get("returnDate") or "Unbekannt")
 
                 record = RawPlayerStats(
                     name=name,
@@ -425,11 +467,11 @@ class StatsCollector:
                     minutes=est_minutes,
                     goals=goals,
                     assists=assists,
-                    xg=round(est_xg, 2),
-                    xa=round(est_xa, 2),
+                    xg=0.0,
+                    xa=0.0,
                     shots=shots,
                     shots_on_target=sot,
-                    key_passes=est_key_passes,
+                    key_passes=0,
                     yellow_cards=yellow_cards,
                     red_cards=red_cards,
                     saves=saves,
@@ -438,6 +480,8 @@ class StatsCollector:
                     injury_status=inj_status,
                     injury_return=inj_return,
                     data_source="espn",
+                    performance_source="fallback",
+                    performance_details=details,
                 )
                 players.append(record)
                 ath_id = str(ath.get("id") or "")
@@ -445,7 +489,6 @@ class StatsCollector:
                     players_by_espn_id[ath_id] = record
                 players_by_key[player_match_key(name, team_short)] = record
 
-        # Enrich exact match-by-match appearances (minutes_played & started) across BL + Pokal + Euro
         self._enrich_espn_recent_boxscores(
             espn_team_meta=espn_team_meta,
             players_by_espn_id=players_by_espn_id,
@@ -462,12 +505,7 @@ class StatsCollector:
         players_by_key: dict[str, RawPlayerStats],
         ref_now: datetime,
     ) -> None:
-        """
-        Fetch exact player starter + substitution minutes for all finished team matches in the last 35 days
-        (covers last 3-5 Bundesliga matchdays + recent DFB-Pokal / UCL / UEL / ECL fixtures).
-        """
         cutoff = ref_now.date() - timedelta(days=35)
-        # event_id -> (date_str, competition, league_slug, home_short, home_name, away_short, away_name)
         unique_events: dict[str, tuple[str, str, str, str, str, str, str]] = {}
 
         for espn_team_id, _, _ in espn_team_meta:
@@ -524,9 +562,8 @@ class StatsCollector:
                 )
                 unique_events[ev_id] = (ev_date.isoformat(), comp_name, slug, h_short, h_name, a_short, a_name)
 
-        # Sort newest first and cap to max 45 match boxscores (covers ~4-5 BL matchdays + Pokal/Euro)
         sorted_events = sorted(unique_events.items(), key=lambda kv: kv[1][0], reverse=True)[:45]
-        logger.info("Lade %d aktuelle Spiel-Boxscores für exakte Einsatzminuten…", len(sorted_events))
+        logger.info("Lade %d aktuelle Spiel-Boxscores (BL/Pokal/Europa) für Einsatzminuten…", len(sorted_events))
 
         for ev_id, (ev_date_str, comp_name, slug, h_short, h_name, a_short, a_name) in sorted_events:
             try:
@@ -600,56 +637,5 @@ class StatsCollector:
                         )
                     )
 
-        # Sort appearances newest first for every player
         for p in players_by_key.values():
             p.recent_appearances.sort(key=lambda a: a.date, reverse=True)
-
-
-def _estimate_xg_from_shots(shots: int, sot: int, goals: int, position: Position) -> float:
-    if position == "GK":
-        return 0.0
-    if shots <= 0 and goals <= 0:
-        return 0.0
-    off_target = max(0, shots - sot)
-    base = sot * 0.27 + off_target * 0.055
-    if position == "FW":
-        base *= 1.12
-    elif position == "DEF":
-        base *= 0.9
-    # Slight shrinkage toward actual goals only when shot data is absent
-    if shots == 0 and goals > 0:
-        base = goals * 0.85
-    return max(0.0, round(base, 2))
-
-
-def _estimate_xa_from_stats(
-    assists: int,
-    fouls_suffered: int,
-    starts: int,
-    minutes: int,
-    position: Position,
-) -> float:
-    if position == "GK" or minutes <= 0:
-        return 0.0
-    per90_base = {"FW": 0.14, "MF": 0.16, "DEF": 0.08, "GK": 0.0}[position]
-    mins_90 = minutes / 90.0
-    prior = mins_90 * per90_base + fouls_suffered * 0.025 + starts * 0.02
-    # Blend observed assists with shot-creation/foul-drawing prior so luck_status stays meaningful
-    return max(0.0, round(0.55 * prior + 0.45 * assists, 2))
-
-
-def _estimate_key_passes(
-    assists: int,
-    est_xa: float,
-    fouls_suffered: int,
-    minutes: int,
-    position: Position,
-) -> int:
-    if position == "GK" or minutes <= 0:
-        return 0
-    raw = est_xa * 6.8 + assists * 1.4 + fouls_suffered * 0.35
-    if position == "MF":
-        raw *= 1.15
-    elif position == "DEF":
-        raw *= 0.85
-    return max(0, int(round(raw)))

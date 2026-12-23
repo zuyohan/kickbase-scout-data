@@ -11,10 +11,10 @@ Die Pipeline sammelt tagesaktuell Daten für alle 18 Bundesliga-Vereine, berechn
 ## Was die Pipeline leistet
 
 - **Spielplan, Tabelle & Pokal/Europa (`schedule_collector.py`):** OpenLigaDB (`bl1`, `dfb`, `ucl`) als kostenlose Hauptquelle + optional `football-data.org` oder kostenloser öffentlicher ESPN-Kalender-Fallback für CL/EL/ECL.
-- **Spieler-Statistiken (`stats_collector.py`):** Understat als Primärquelle für xG/xA/Schüsse/Key Passes; bei Understat-Wartung oder Ausfall automatische, nahtlose Umschaltung (**Graceful Degradation**) auf die kostenlose öffentliche ESPN-Bundesliga-API inkl. realer Spiel-Boxscores aller Wettbewerbe.
+- **Live-Performance-Statistiken (`fotmob_collector.py` & `stats_collector.py`, Schema v2.0):** Dynamischer Live-Abruf aller 18 Bundesliga-Kader und 6 Detail-Kategorien (`shooting`, `physical`, `passing`, `possession`, `defending`, `discipline`) direkt von **FotMob** (Liga-ID `54`, ohne geschätzte Kickbase-Punkte; fehlende Live-Felder bleiben ehrlich `null`). Automatischer Fallback auf Understat/ESPN inkl. Spiel-Boxscores aller Wettbewerbe.
 - **Presse & Trainer-PKs (`press_collector.py` & `press_analyzer.py`):** Kostenlose deutsche RSS-Feeds (Kicker, Sportschau, Transfermarkt) + optionale YouTube-PK-Transkripte. Mit `GEMINI_API_KEY` erstellt `gemini-2.5-flash` prägnante KI-Stichpunkte; ohne Key greift automatisch ein deterministischer Keyword-Klassifizierer (`POSITIVE` / `NEUTRAL` / `WARNING`).
 - **Kader-Kontext (`context_collector.py`):** Automatische Auswertung von Verletzungen/Ausfällen + optionale manuelle Ergänzungen über `data/manual_overrides.json` (z. B. eigene `kickbase_id`-Zuordnungen, Standard-Schützen oder Verletzungen).
-- **Kickbase Scoring-Engine (`scoring_engine.py`):** Transparente gewichtete Berechnung (35 % Startelf & Belastung, 30 % Performance-Index, 20 % Spielplan der nächsten 4 Spieltage, 10 % Presse-Sentiment, 5 % Kader-Kontext).
+- **Dynamische Scoring-Engine (`scoring_engine.py`):** Positionsrelative Perzentil-/Z-Score-Berechnung pro 90 Minuten (mit Dämpfung unter 180 Min. und dynamischer Umverteilung bei `null`-Kategorien) als 30 %-Faktor im gewichteten `buy_score` (35 % Startelf & Belastung, 30 % Performance-Index, 20 % Spielplan der nächsten 4 Spieltage, 10 % Presse-Sentiment, 5 % Kader-Kontext).
 
 ---
 

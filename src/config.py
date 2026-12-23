@@ -12,10 +12,15 @@ PUBLIC_DIR = PROJECT_ROOT / "public"
 PUBLIC_OUTPUT_PATH = PUBLIC_DIR / "players_data.json"
 MANUAL_OVERRIDES_PATH = PROJECT_ROOT / "data" / "manual_overrides.json"
 
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "2.0"
 
 HTTP_TIMEOUT_SECONDS = 20.0
 RATE_LIMIT_PAUSE_SECONDS = 0.35
+
+FOTMOB_BASE_URL = "https://www.fotmob.com"
+FOTMOB_BUNDESLIGA_LEAGUE_ID = 54
+FOTMOB_MAX_WORKERS = 4
+FOTMOB_JITTER_RANGE = (0.04, 0.14)
 
 DEFAULT_HEADERS = {
     "User-Agent": (
@@ -38,6 +43,39 @@ SCORING_WEIGHTS = {
     "schedule": 0.20,
     "press": 0.10,
     "context": 0.05,
+}
+
+# Position-specific weights across the 6 live FotMob performance categories (Section 5)
+POSITION_CATEGORY_WEIGHTS: dict[str, dict[str, float]] = {
+    "FW": {
+        "shooting": 0.35,
+        "possession": 0.20,
+        "passing": 0.20,
+        "physical": 0.15,
+        "defending": 0.05,
+        "discipline": 0.05,
+    },
+    "MF": {
+        "passing": 0.30,
+        "possession": 0.20,
+        "shooting": 0.15,
+        "defending": 0.15,
+        "physical": 0.15,
+        "discipline": 0.05,
+    },
+    "DEF": {
+        "defending": 0.35,
+        "passing": 0.25,
+        "possession": 0.15,
+        "physical": 0.15,
+        "shooting": 0.05,
+        "discipline": 0.05,
+    },
+    "GK": {
+        "defending": 0.60,
+        "passing": 0.25,
+        "discipline": 0.15,
+    },
 }
 
 VERDICT_THRESHOLDS = {

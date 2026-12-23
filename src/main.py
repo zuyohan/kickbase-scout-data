@@ -1,10 +1,13 @@
 """
-Main orchestrator for Kickbase Scout Data Pipeline.
+Main orchestrator for Kickbase Scout Data Pipeline (schema_version 2.0).
 
 Run via: `python -m src.main`
-Collects live Bundesliga schedule/standings, player statistics, German news/press quotes,
-and injury context, computes Kickbase scouting scores, validates strictly via Pydantic v2,
-and atomically writes `public/players_data.json`.
+Collects 100 % live Bundesliga data on every run:
+- Schedule & Standings: OpenLigaDB (+ optional football-data.org / ESPN Euro fallback)
+- Primary Performance Stats (6 categories): FotMob live Bundesliga (League ID 54)
+- Multi-competition recent match minutes & fallback stats: Understat / ESPN
+- German Press & Coach Quotes: RSS feeds + optional YouTube PK transcripts + optional Gemini 2.5 Flash
+Validates strictly with Pydantic v2 and writes atomically to `public/players_data.json`.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ from dotenv import load_dotenv
 import httpx
 
 from src.collectors.context_collector import ContextCollector
+from src.collectors.fotmob_collector import FotMobCollector
 from src.collectors.press_collector import PressCollector
 from src.collectors.schedule_collector import ScheduleCollector
 from src.collectors.stats_collector import StatsCollector
@@ -33,9 +37,21 @@ from src.config import (
     SCHEMA_VERSION,
     detect_current_season,
 )
-from src.models import Meta, PlayersDataset
+from src.models import (
+    DefendingDetails,
+    DisciplineDetails,
+    Meta,
+    PassingDetails,
+    PerformanceDetails,
+    PhysicalDetails,
+    PlayersDataset,
+    PossessionDetails,
+    RawPlayerStats,
+    ShootingDetails,
+)
 from src.processors.press_analyzer import PressAnalyzer
-from src.processors.scoring_engine import ScoringEngine
+from src.processors.scoring_engine import CATEGORY_NAMES, ScoringEngine
+from src.utils.matching import fuzzy_match_player, player_match_key
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +64,6 @@ def _configure_logging() -> None:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         datefmt="%H:%M:%S",
     )
-    # Keep noisy HTTP libraries calm
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
 
@@ -64,14 +79,152 @@ def _load_previous_dataset(path: Path) -> PlayersDataset | None:
         return None
 
 
+def _has_rich_fotmob_details(details: PerformanceDetails) -> bool:
+    """Return True if at least 2 of the 6 categories contain live non-null fields."""
+    non_empty = 0
+    for cat in CATEGORY_NAMES:
+        bucket = getattr(details, cat)
+        if any(v is not None for v in bucket.model_dump().values()):
+            non_empty += 1
+    return non_empty >= 2
+
+
+def _merge_non_null_details(primary: PerformanceDetails, fallback: PerformanceDetails) -> tuple[PerformanceDetails, bool]:
+    """Fill strictly missing (`None`) detail fields in `primary` using live values from `fallback`."""
+    used_fallback = False
+
+    def _merge_model(cls, p_obj, f_obj):  # type: ignore[no-untyped-def]
+        nonlocal used_fallback
+        p_dict = p_obj.model_dump()
+        f_dict = f_obj.model_dump()
+        merged = dict(p_dict)
+        for field_name, p_val in p_dict.items():
+            if p_val is None and f_dict.get(field_name) is not None:
+                merged[field_name] = f_dict[field_name]
+                used_fallback = True
+        return cls(**merged)
+
+    merged_details = PerformanceDetails(
+        shooting=_merge_model(ShootingDetails, primary.shooting, fallback.shooting),
+        physical=_merge_model(PhysicalDetails, primary.physical, fallback.physical),
+        passing=_merge_model(PassingDetails, primary.passing, fallback.passing),
+        possession=_merge_model(PossessionDetails, primary.possession, fallback.possession),
+        defending=_merge_model(DefendingDetails, primary.defending, fallback.defending),
+        discipline=_merge_model(DisciplineDetails, primary.discipline, fallback.discipline),
+    )
+    return merged_details, used_fallback
+
+
+def merge_fotmob_and_fallback_players(
+    fotmob_players: list[RawPlayerStats],
+    fallback_players: list[RawPlayerStats],
+) -> list[RawPlayerStats]:
+    """
+    Merge live FotMob primary stats with Understat/ESPN fallback stats & exact recent boxscores.
+    Sets `performance_source` honestly to `"fotmob"`, `"mixed"`, or `"fallback"`.
+    """
+    if not fotmob_players:
+        for fp in fallback_players:
+            fp.performance_source = "fallback"
+        return fallback_players
+
+    # Index fallback players by exact key and by team for fuzzy name matching
+    fb_by_key: dict[str, RawPlayerStats] = {}
+    fb_by_team: dict[str, dict[str, RawPlayerStats]] = {}
+    for fp in fallback_players:
+        key = player_match_key(fp.name, fp.team_short)
+        fb_by_key[key] = fp
+        fb_by_team.setdefault(fp.team_short, {})[fp.name] = fp
+
+    matched_fb_keys: set[str] = set()
+    merged_list: list[RawPlayerStats] = []
+
+    for fm in fotmob_players:
+        fm_key = player_match_key(fm.name, fm.team_short)
+        fb = fb_by_key.get(fm_key)
+        if fb is None:
+            team_candidates = fb_by_team.get(fm.team_short, {})
+            if team_candidates:
+                hit = fuzzy_match_player(fm.name, list(team_candidates.keys()), threshold=85.0)
+                if hit:
+                    fb = team_candidates[hit[0]]
+
+        if fb is not None:
+            matched_fb_keys.add(player_match_key(fb.name, fb.team_short))
+            # Always prefer richer multi-competition recent boxscores (BL + Pokal + CL/EL) from ESPN/Understat
+            if fb.recent_appearances:
+                fm.recent_appearances = fb.recent_appearances
+            if fb.injury_status and not fm.injury_status:
+                fm.injury_status = fb.injury_status
+                fm.injury_return = fb.injury_return
+            if fm.starts == 0 and fb.starts > 0:
+                fm.starts = fb.starts
+
+            # Determine if FotMob had live detail stats or needed fallback fill
+            if fm.minutes > 0:
+                if _has_rich_fotmob_details(fm.performance_details):
+                    # FotMob provided full live category details -> keep pure "fotmob"
+                    fm.performance_source = "fotmob"
+                else:
+                    merged_det, used_fb = _merge_non_null_details(
+                        fm.performance_details, fb.performance_details
+                    )
+                    fm.performance_details = merged_det
+                    if used_fb:
+                        fm.performance_source = "mixed"
+                        if fm.xg == 0.0 and fb.xg > 0.0:
+                            fm.xg = fb.xg
+                        if fm.xa == 0.0 and fb.xa > 0.0:
+                            fm.xa = fb.xa
+                        if fm.goals == 0 and fb.goals > 0:
+                            fm.goals = fb.goals
+                        if fm.assists == 0 and fb.assists > 0:
+                            fm.assists = fb.assists
+                        if fm.yellow_cards == 0 and fb.yellow_cards > 0:
+                            fm.yellow_cards = fb.yellow_cards
+                    else:
+                        fm.performance_source = "fotmob"
+            else:
+                # 0-minute FotMob squad player: if fallback says player actually played, enrich honestly
+                if fb.minutes > 0 and fb.games > 0:
+                    fm.minutes = fb.minutes
+                    fm.games = fb.games
+                    fm.starts = fb.starts
+                    fm.goals = fb.goals
+                    fm.assists = fb.assists
+                    fm.xg = fb.xg
+                    fm.xa = fb.xa
+                    fm.shots = fb.shots
+                    fm.shots_on_target = fb.shots_on_target
+                    fm.yellow_cards = fb.yellow_cards
+                    fm.red_cards = fb.red_cards
+                    fm.saves = fb.saves
+                    fm.performance_details = fb.performance_details
+                    fm.performance_source = "fallback"
+                else:
+                    fm.performance_source = "fotmob"
+        else:
+            fm.performance_source = "fotmob"
+
+        merged_list.append(fm)
+
+    # Add any active Bundesliga players present in fallback that FotMob missed
+    for fp in fallback_players:
+        fp_key = player_match_key(fp.name, fp.team_short)
+        if fp_key not in matched_fb_keys and fp.games > 0:
+            fp.performance_source = "fallback"
+            merged_list.append(fp)
+
+    return merged_list
+
+
 def _atomic_write_json(dataset: PlayersDataset, output_path: Path) -> int:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     payload = dataset.model_dump(mode="json")
 
-    # Pretty JSON first; switch to compact if approaching the 3 MB ceiling
     serialized = json.dumps(payload, ensure_ascii=False, indent=2)
     encoded = serialized.encode("utf-8")
-    if len(encoded) > 2_400_000:
+    if len(encoded) > 2_500_000:
         serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         encoded = serialized.encode("utf-8")
 
@@ -100,14 +253,19 @@ def run_pipeline(
     season = detect_current_season(now_utc.date())
     all_warnings: list[str] = []
 
-    logger.info("=== Kickbase Scout Data Pipeline gestartet (Saison %d/%02d) ===", season, (season + 1) % 100)
+    logger.info(
+        "=== Kickbase Scout Data Pipeline v%s gestartet (Saison %d/%02d) ===",
+        SCHEMA_VERSION,
+        season,
+        (season + 1) % 100,
+    )
 
     with httpx.Client(
         timeout=HTTP_TIMEOUT_SECONDS,
         follow_redirects=True,
         headers=DEFAULT_HEADERS,
     ) as client:
-        # 1. Schedule & Standings (OpenLigaDB + optional football-data.org + ESPN Euro fallback)
+        # 1. Schedule & Standings (OpenLigaDB + optional football-data.org / ESPN Euro fallback)
         schedule = ScheduleCollector(client=client).collect(season=season, now_utc=now_utc)
         all_warnings.extend(schedule.warnings)
         logger.info(
@@ -116,46 +274,53 @@ def run_pipeline(
             len(schedule.standings),
         )
 
-        # 2. Player Stats (Understat primary + ESPN Bundesliga live fallback)
-        raw_players, stats_warnings = StatsCollector(client=client).collect(
+        # 2. Primary Live Stats: FotMob Bundesliga (League ID 54, 18 squads + 6 categories)
+        fotmob_players, fotmob_warnings = FotMobCollector().collect(now_utc=now_utc)
+        all_warnings.extend(fotmob_warnings)
+
+        # 3. Fallback Stats + Multi-Competition Boxscores (Understat if online, ESPN boxscores)
+        # Skip Understat probe only if FotMob already succeeded fully; always get ESPN boxscores for recent workload
+        fallback_players, fallback_warnings = StatsCollector(client=client).collect(
             season=schedule.season,
             now_utc=now_utc,
+            include_understat=(len(fotmob_players) < 150),
         )
-        all_warnings.extend(stats_warnings)
+        all_warnings.extend(fallback_warnings)
 
-        # 3. Press & News (Free German RSS + optional YouTube PK transcripts)
+        # 4. Press & News (Free German RSS + optional YouTube PK transcripts)
         articles, press_warnings = PressCollector(
             client=client,
             enable_youtube_pk=enable_youtube_pk,
         ).collect(days_back=7, now_utc=now_utc)
         all_warnings.extend(press_warnings)
 
-    # Graceful fallback to previous valid dataset if all live player stat sources failed
+    raw_players = merge_fotmob_and_fallback_players(fotmob_players, fallback_players)
+
     if not raw_players:
         previous = _load_previous_dataset(output_path)
         if previous is not None:
             logger.warning(
-                "Keine Live-Spielerdaten erhalten — übernehme vorhandenen Datensatz (%d Spieler) als Fallback.",
+                "Keine Live-Spielerdaten erhalten — übernehme vorhandenen Datensatz (%d Spieler).",
                 len(previous.players),
             )
             previous.meta.generated_at = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
             _atomic_write_json(previous, output_path)
             return previous
         raise RuntimeError(
-            "Keine Spielerdaten von externen Quellen erhalten und kein vorheriger Datensatz vorhanden."
+            "Keine Spielerdaten von externen Live-Quellen erhalten und kein vorheriger Datensatz vorhanden."
         )
 
-    # 4. Context & Injuries
+    # 5. Context & Injuries
     context_bundle = ContextCollector().collect(players=raw_players, articles=articles)
 
-    # 5. Press Sentiment & Bullet Analysis (Gemini 2.5 Flash or deterministic keyword fallback)
+    # 6. Press Sentiment & Bullet Analysis (Gemini 2.5 Flash or deterministic keyword fallback)
     press_by_key, analyzer_warnings = PressAnalyzer().analyze(
         players=raw_players,
         articles=articles,
     )
     all_warnings.extend(analyzer_warnings)
 
-    # 6. Scoring Engine
+    # 7. Scoring Engine (6 live categories, dynamic null redistribution, no Kickbase point estimates)
     scored_players = ScoringEngine().score_players(
         raw_players=raw_players,
         schedule=schedule,
@@ -164,7 +329,7 @@ def run_pipeline(
         now_utc=now_utc,
     )
 
-    # 7. Strict Pydantic v2 validation of complete output
+    # 8. Strict Pydantic v2 validation of complete output
     dataset = PlayersDataset(
         meta=Meta(
             generated_at=now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -174,59 +339,110 @@ def run_pipeline(
         players=scored_players,
     )
 
-    # 8. Atomic write
+    # 9. Atomic write
     size_bytes = _atomic_write_json(dataset, output_path)
     elapsed = time.monotonic() - started_at
 
-    # 9. Console summary
-    _print_summary(dataset, output_path, size_bytes, elapsed, all_warnings)
+    # 10. Diagnostic summary + 2 live player proofs read directly back from output_path
+    _print_diagnostic_summary(output_path, size_bytes, elapsed, all_warnings)
     return dataset
 
 
-def _print_summary(
-    dataset: PlayersDataset,
+def _print_diagnostic_summary(
     output_path: Path,
     size_bytes: int,
     elapsed_sec: float,
     warnings: list[str],
 ) -> None:
-    verdict_counts = Counter(p.recommendation.verdict for p in dataset.players)
-    teams = sorted({p.team_short for p in dataset.players})
-    with_press = sum(1 for p in dataset.players if p.press)
-    with_rest_bonus = sum(1 for p in dataset.players if p.workload.rest_bonus)
-    with_suspension_risk = sum(1 for p in dataset.players if p.context.suspension_risk)
+    saved = json.loads(output_path.read_text(encoding="utf-8"))
+    players = saved["players"]
+    meta = saved["meta"]
 
-    print("\n" + "=" * 68)
-    print("  KICKBASE SCOUT DATA PIPELINE — ERFOLGREICH ABGESCHLOSSEN")
-    print("=" * 68)
+    total = len(players)
+    active = [p for p in players if p["performance"]["minutes_played_season"] > 0]
+    active_count = len(active)
+
+    src_counts = Counter(p["performance"]["data_source"] for p in players)
+    verdict_counts = Counter(p["recommendation"]["verdict"] for p in players)
+    teams = sorted({p["team_short"] for p in players})
+
+    print("\n" + "=" * 74)
+    print(f"  KICKBASE SCOUT DATA PIPELINE (SCHEMA v{meta['schema_version']}) — LIVE-DIAGNOSE")
+    print("=" * 74)
     print(f"  Ausgabe-Datei : {output_path} ({size_bytes / 1024:.1f} KB)")
-    print(f"  Stand (UTC)   : {dataset.meta.generated_at} | Spieltag {dataset.meta.matchday}")
-    print(f"  Spieler       : {len(dataset.players)} Spieler aus {len(teams)} Vereinen")
+    print(f"  Stand (UTC)   : {meta['generated_at']} | Spieltag {meta['matchday']} | Laufzeit {elapsed_sec:.1f} s")
+    print(f"  Spieler       : {total} Bundesliga-Spieler ({active_count} aktiv mit >0 Min.) aus {len(teams)} Vereinen")
     print(f"  Vereine       : {', '.join(teams)}")
+    print(
+        f"  Datenquellen  : fotmob={src_counts['fotmob']} | "
+        f"mixed={src_counts['mixed']} | fallback={src_counts['fallback']}"
+    )
     print(
         f"  Empfehlungen  : BUY={verdict_counts['BUY']} | "
         f"WATCH={verdict_counts['WATCH']} | AVOID={verdict_counts['AVOID']}"
     )
-    print(
-        f"  Signale       : Presse={with_press} | Schonungs-Bonus={with_rest_bonus} | "
-        f"Gelbsperre-Risiko={with_suspension_risk}"
-    )
-    print(f"  Laufzeit      : {elapsed_sec:.1f} s")
 
-    print("\n  Top 5 BUY-Kandidaten:")
-    for idx, p in enumerate(dataset.players[:5], start=1):
+    print("\n  Kategorie-Abdeckung (nicht-null Live-Werte):")
+    for cat in CATEGORY_NAMES:
+        with_cat_all = sum(1 for p in players if p["performance"]["category_scores"][cat] is not None)
+        with_cat_active = sum(1 for p in active if p["performance"]["category_scores"][cat] is not None)
+        pct_all = (with_cat_all / total * 100.0) if total else 0.0
+        pct_active = (with_cat_active / active_count * 100.0) if active_count else 0.0
         print(
-            f"    {idx}. {p.name} ({p.team_short}, {p.position}) — "
-            f"Score {p.recommendation.buy_score} [{p.recommendation.verdict}] | "
-            f"Startelf {p.recommendation.startelf_probability}% | "
-            f"Index {p.performance.index_score} | {p.recommendation.summary_reason}"
+            f"    - {cat:<11}: {with_cat_active:>3}/{active_count} aktive Spieler ({pct_active:5.1f} %) "
+            f"| {with_cat_all:>3}/{total} gesamt ({pct_all:5.1f} %)"
         )
+
+    # 2 real live players directly from saved public/players_data.json as proof
+    sample_players = [
+        p for p in players if p["performance"]["data_source"] == "fotmob" and p["performance"]["minutes_played_season"] >= 450
+    ][:2]
+    if len(sample_players) < 2:
+        sample_players = players[:2]
+
+    print("\n  Live-Beweis — 2 reale Spieler direkt aus public/players_data.json:")
+    for idx, sp in enumerate(sample_players, start=1):
+        perf = sp["performance"]
+        rec = sp["recommendation"]
+        sh = perf["details"]["shooting"]
+        pa = perf["details"]["passing"]
+        po = perf["details"]["possession"]
+        df = perf["details"]["defending"]
+        ph = perf["details"]["physical"]
+        print(
+            f"\n  [{idx}] {sp['name']} ({sp['team']} / {sp['team_short']}, {sp['position']}) "
+            f"— source={perf['data_source']}, {perf['matches_played_season']} Sp., {perf['minutes_played_season']} Min."
+        )
+        print(
+            f"      Buy-Score: {rec['buy_score']} [{rec['verdict']}] | Startelf: {rec['startelf_probability']}% | "
+            f"Perf-Index: {perf['index_score']} | Luck: {perf['luck_status']}"
+        )
+        print(f"      Category Scores : {perf['category_scores']}")
+        print(
+            f"      Shooting        : Tore={sh['goals']}, xG={sh['xg']}, xGOT={sh['xgot']}, "
+            f"Schüsse={sh['shots']} (SoT={sh['shots_on_target']}, Kopf={sh['headed_shots']})"
+        )
+        print(
+            f"      Passing         : Assists={pa['assists']}, xA={pa['xa']}, "
+            f"Pässe={pa['successful_passes']} ({pa['successful_passes_pct']}%), "
+            f"LBP={pa['line_breaking_passes']}, Chancen={pa['chances_created']}"
+        )
+        print(
+            f"      Possession      : Dribblings={po['successful_dribbles']} ({po['successful_dribbles_pct']}%), "
+            f"Zweikämpfe={po['duels_won']} ({po['duels_won_pct']}%), "
+            f"Touches={po['touches']} (Box={po['touches_in_opp_box']})"
+        )
+        print(
+            f"      Defending       : DefAct={df['defensive_contributions']}, Tackles={df['tackles']}, "
+            f"Int={df['interceptions']}, Rec={df['recoveries']}, xGA={df['xg_against_on_pitch']}"
+        )
+        print(f"      Physical        : {ph}")
 
     if warnings:
         print(f"\n  Hinweise / Graceful Degradation ({len(warnings)}):")
         for w in warnings[:8]:
             print(f"    - {w}")
-    print("=" * 68 + "\n")
+    print("=" * 74 + "\n")
 
 
 def main() -> int:

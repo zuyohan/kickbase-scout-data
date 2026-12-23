@@ -1,4 +1,4 @@
-"""Strict Pydantic v2 schemas for `public/players_data.json` and internal pipeline records."""
+"""Strict Pydantic v2 schemas (schema_version 2.0) for `public/players_data.json` and internal records."""
 
 from __future__ import annotations
 
@@ -13,12 +13,19 @@ Verdict = Literal["BUY", "WATCH", "AVOID"]
 RiskLevel = Literal["LOW", "MEDIUM", "HIGH"]
 LuckStatus = Literal["OVERPERFORMING", "FAIR", "UNDERPERFORMING"]
 PressSentiment = Literal["POSITIVE", "NEUTRAL", "WARNING"]
+PerformanceDataSource = Literal["fotmob", "mixed", "fallback"]
 
 
 def _ensure_finite(value: float, digits: int = 2) -> float:
     if not isinstance(value, (int, float)) or not math.isfinite(float(value)):
         raise ValueError("Numeric value must be finite (no NaN or Infinity).")
     return round(float(value), digits)
+
+
+def _ensure_optional_finite(value: float | None, digits: int = 2) -> float | None:
+    if value is None:
+        return None
+    return _ensure_finite(value, digits=digits)
 
 
 class StrictBaseModel(BaseModel):
@@ -28,7 +35,7 @@ class StrictBaseModel(BaseModel):
 class Meta(StrictBaseModel):
     generated_at: str = Field(min_length=10)
     matchday: int = Field(ge=1, le=38)
-    schema_version: str = Field(default="1.0", min_length=1)
+    schema_version: str = Field(default="2.0", min_length=1)
 
 
 class Recommendation(StrictBaseModel):
@@ -63,34 +70,135 @@ class Workload(StrictBaseModel):
     upcoming_other_competitions: list[UpcomingOtherCompetition] = Field(default_factory=list)
 
 
-class KeyMetrics(StrictBaseModel):
-    pass_accuracy_pct: float = Field(ge=0.0, le=100.0)
-    duels_won_pct: float = Field(ge=0.0, le=100.0)
-    shots_per_90: float = Field(ge=0.0)
-    key_passes_per_90: float = Field(ge=0.0)
-    set_piece_taker: bool
+class CategoryScores(StrictBaseModel):
+    shooting: int | None = Field(default=None, ge=0, le=100)
+    physical: int | None = Field(default=None, ge=0, le=100)
+    passing: int | None = Field(default=None, ge=0, le=100)
+    possession: int | None = Field(default=None, ge=0, le=100)
+    defending: int | None = Field(default=None, ge=0, le=100)
+    discipline: int | None = Field(default=None, ge=0, le=100)
 
-    @field_validator("pass_accuracy_pct", "duels_won_pct", "shots_per_90", "key_passes_per_90")
+
+class ShootingDetails(StrictBaseModel):
+    goals: int | None = Field(default=None, ge=0)
+    xg: float | None = Field(default=None, ge=0.0)
+    xgot: float | None = Field(default=None, ge=0.0)
+    non_penalty_xg: float | None = Field(default=None, ge=0.0)
+    shots: int | None = Field(default=None, ge=0)
+    shots_on_target: int | None = Field(default=None, ge=0)
+    headed_shots: int | None = Field(default=None, ge=0)
+
+    @field_validator("xg", "xgot", "non_penalty_xg")
     @classmethod
-    def validate_finite_metrics(cls, value: float) -> float:
-        return _ensure_finite(value, digits=1)
+    def validate_floats(cls, value: float | None) -> float | None:
+        return _ensure_optional_finite(value, digits=2)
+
+
+class PhysicalDetails(StrictBaseModel):
+    top_speed_kmh: float | None = Field(default=None, ge=0.0)
+    distance_covered_km: float | None = Field(default=None, ge=0.0)
+    running_km: float | None = Field(default=None, ge=0.0)
+    sprinting_km: float | None = Field(default=None, ge=0.0)
+    sprints: int | None = Field(default=None, ge=0)
+
+    @field_validator("top_speed_kmh", "distance_covered_km", "running_km", "sprinting_km")
+    @classmethod
+    def validate_floats(cls, value: float | None) -> float | None:
+        return _ensure_optional_finite(value, digits=2)
+
+
+class PassingDetails(StrictBaseModel):
+    assists: int | None = Field(default=None, ge=0)
+    xa: float | None = Field(default=None, ge=0.0)
+    successful_passes: int | None = Field(default=None, ge=0)
+    successful_passes_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    accurate_long_balls: int | None = Field(default=None, ge=0)
+    accurate_long_balls_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    line_breaking_passes: int | None = Field(default=None, ge=0)
+    chances_created: int | None = Field(default=None, ge=0)
+    big_chances_created: int | None = Field(default=None, ge=0)
+    successful_crosses: int | None = Field(default=None, ge=0)
+    successful_crosses_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+
+    @field_validator("xa")
+    @classmethod
+    def validate_xa(cls, value: float | None) -> float | None:
+        return _ensure_optional_finite(value, digits=2)
+
+    @field_validator("successful_passes_pct", "accurate_long_balls_pct", "successful_crosses_pct")
+    @classmethod
+    def validate_pcts(cls, value: float | None) -> float | None:
+        return _ensure_optional_finite(value, digits=1)
+
+
+class PossessionDetails(StrictBaseModel):
+    successful_dribbles: int | None = Field(default=None, ge=0)
+    successful_dribbles_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    duels_won: int | None = Field(default=None, ge=0)
+    duels_won_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    aerial_duels_won: int | None = Field(default=None, ge=0)
+    aerial_duels_won_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    touches: int | None = Field(default=None, ge=0)
+    touches_in_opp_box: int | None = Field(default=None, ge=0)
+    dispossessed: int | None = Field(default=None, ge=0)
+    fouls_won: int | None = Field(default=None, ge=0)
+
+    @field_validator("successful_dribbles_pct", "duels_won_pct", "aerial_duels_won_pct")
+    @classmethod
+    def validate_pcts(cls, value: float | None) -> float | None:
+        return _ensure_optional_finite(value, digits=1)
+
+
+class DefendingDetails(StrictBaseModel):
+    defensive_contributions: int | None = Field(default=None, ge=0)
+    tackles: int | None = Field(default=None, ge=0)
+    interceptions: int | None = Field(default=None, ge=0)
+    fouls_committed: int | None = Field(default=None, ge=0)
+    recoveries: int | None = Field(default=None, ge=0)
+    possession_won_final_3rd: int | None = Field(default=None, ge=0)
+    dribbled_past: int | None = Field(default=None, ge=0)
+    clearances: int | None = Field(default=None, ge=0)
+    clean_sheets: int | None = Field(default=None, ge=0)
+    goals_conceded_on_pitch: int | None = Field(default=None, ge=0)
+    xg_against_on_pitch: float | None = Field(default=None, ge=0.0)
+
+    @field_validator("xg_against_on_pitch")
+    @classmethod
+    def validate_xg_against(cls, value: float | None) -> float | None:
+        return _ensure_optional_finite(value, digits=2)
+
+
+class DisciplineDetails(StrictBaseModel):
+    yellow_cards: int | None = Field(default=None, ge=0)
+    red_cards: int | None = Field(default=None, ge=0)
+
+
+class PerformanceDetails(StrictBaseModel):
+    shooting: ShootingDetails = Field(default_factory=ShootingDetails)
+    physical: PhysicalDetails = Field(default_factory=PhysicalDetails)
+    passing: PassingDetails = Field(default_factory=PassingDetails)
+    possession: PossessionDetails = Field(default_factory=PossessionDetails)
+    defending: DefendingDetails = Field(default_factory=DefendingDetails)
+    discipline: DisciplineDetails = Field(default_factory=DisciplineDetails)
 
 
 class Performance(StrictBaseModel):
     index_score: int = Field(ge=0, le=100)
-    avg_points_last_5: int = Field(ge=0)
-    avg_raw_points_last_5: int = Field(ge=0)
-    points_per_million: float = Field(ge=0.0)
+    data_source: PerformanceDataSource
+    minutes_played_season: int = Field(ge=0)
+    matches_played_season: int = Field(ge=0)
+    luck_status: LuckStatus
     goals_actual: int = Field(ge=0)
     xg: float = Field(ge=0.0)
     assists_actual: int = Field(ge=0)
     xa: float = Field(ge=0.0)
-    luck_status: LuckStatus
-    key_metrics: KeyMetrics
+    set_piece_taker: bool
+    category_scores: CategoryScores
+    details: PerformanceDetails
 
-    @field_validator("points_per_million", "xg", "xa")
+    @field_validator("xg", "xa")
     @classmethod
-    def validate_finite_perf(cls, value: float) -> float:
+    def validate_perf_floats(cls, value: float) -> float:
         return _ensure_finite(value, digits=2)
 
 
@@ -214,15 +322,21 @@ class RawPlayerStats:
     yellow_cards: int = 0
     red_cards: int = 0
     saves: int = 0
+    save_percentage: float | None = None
+    goals_prevented: float | None = None
     goals_conceded: int = 0
     fouls_suffered: int = 0
     xg_buildup: float = 0.0
     xg_chain: float = 0.0
     npg: int = 0
+    fotmob_id: int | None = None
+    fotmob_rating: float | None = None
     injury_status: str | None = None
     injury_return: str | None = None
     recent_appearances: list[PlayerAppearance] = field(default_factory=list)
-    data_source: str = "understat"
+    data_source: str = "fotmob"
+    performance_source: PerformanceDataSource = "fallback"
+    performance_details: PerformanceDetails = field(default_factory=PerformanceDetails)
 
 
 @dataclass

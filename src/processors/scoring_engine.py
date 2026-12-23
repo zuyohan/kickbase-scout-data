@@ -1,20 +1,25 @@
 """
-Kickbase scoring engine implementing Section 4 transparently:
+Kickbase scoring engine (schema_version 2.0 — 100 % live season stats, no Kickbase point estimates):
 A. Workload, rotation risk & "Schonungs-Bonus"
 B. Startelf probability (0-98)
-C. Position-normalized Performance-Index (0-100), proxy Kickbase points & Luck-Check
-D. Opponent difficulty integration (next 4 Bundesliga fixtures)
-E. Weighted Buy-Score (0-100), Verdict (BUY/WATCH/AVOID) & German 1-sentence summary_reason
+C. Position-relative 6-category scores (`shooting`, `physical`, `passing`, `possession`,
+   `defending`, `discipline`) normalized per 90 min with <180 min damping & dynamic weight
+   redistribution for missing `null` categories -> `index_score` (0-100) + Luck-Check
+D. Opponent difficulty (next 4 Bundesliga matches)
+E. Weighted Buy-Score (0-100), Verdict (`BUY` / `WATCH` / `AVOID`) & German summary_reason
 """
 
 from __future__ import annotations
 
+import math
 from datetime import date, datetime, timedelta, timezone
+from statistics import mean, pstdev
+from typing import Callable
 
 from src.collectors.context_collector import ContextBundle
-from src.config import SCORING_WEIGHTS, VERDICT_THRESHOLDS
+from src.config import POSITION_CATEGORY_WEIGHTS, SCORING_WEIGHTS, VERDICT_THRESHOLDS
 from src.models import (
-    KeyMetrics,
+    CategoryScores,
     LuckStatus,
     Performance,
     PlayerContext,
@@ -26,11 +31,22 @@ from src.models import (
     Recommendation,
     RiskLevel,
     ScheduleBundle,
-    TeamStanding,
     Verdict,
     Workload,
 )
 from src.utils.matching import make_short_name, normalize_ascii_simple, player_match_key
+
+CATEGORY_NAMES: tuple[str, ...] = (
+    "shooting",
+    "physical",
+    "passing",
+    "possession",
+    "defending",
+    "discipline",
+)
+
+# Metric specification: (extractor(raw, mins_90) -> float | None, weight, higher_is_better, ref_high_for_single_player)
+MetricSpec = tuple[Callable[[RawPlayerStats, float], float | None], float, bool, float]
 
 
 def _clamp(value: float, low: float, high: float) -> float:
@@ -41,13 +57,173 @@ def _clamp_int(value: float, low: int, high: int) -> int:
     return int(round(_clamp(value, float(low), float(high))))
 
 
+def _p90(value: int | float | None, mins_90: float) -> float | None:
+    if value is None or mins_90 <= 0:
+        return None
+    return float(value) / mins_90
+
+
+def _direct(value: int | float | None, _mins_90: float) -> float | None:
+    if value is None:
+        return None
+    return float(value)
+
+
+def _metric_specs_by_category(pos: Position) -> dict[str, list[MetricSpec]]:
+    """
+    Defines live per-90 / rate metrics per category.
+    Only non-None live values participate; missing values stay excluded (never faked as 0).
+    """
+    shooting: list[MetricSpec] = [
+        (lambda r, m: _p90(r.performance_details.shooting.xg, m), 0.28, True, 0.65),
+        (lambda r, m: _p90(r.performance_details.shooting.xgot, m), 0.20, True, 0.65),
+        (lambda r, m: _p90(r.performance_details.shooting.non_penalty_xg, m), 0.14, True, 0.55),
+        (lambda r, m: _p90(r.performance_details.shooting.goals, m), 0.16, True, 0.65),
+        (lambda r, m: _p90(r.performance_details.shooting.shots, m), 0.10, True, 3.5),
+        (lambda r, m: _p90(r.performance_details.shooting.shots_on_target, m), 0.08, True, 1.5),
+        (lambda r, m: _p90(r.performance_details.shooting.headed_shots, m), 0.04, True, 0.8),
+    ]
+
+    physical: list[MetricSpec] = [
+        (lambda r, m: _direct(r.performance_details.physical.top_speed_kmh, m), 0.25, True, 34.5),
+        (lambda r, m: _p90(r.performance_details.physical.distance_covered_km, m), 0.25, True, 11.5),
+        (lambda r, m: _p90(r.performance_details.physical.running_km, m), 0.15, True, 8.5),
+        (lambda r, m: _p90(r.performance_details.physical.sprinting_km, m), 0.18, True, 0.9),
+        (lambda r, m: _p90(r.performance_details.physical.sprints, m), 0.17, True, 28.0),
+    ]
+
+    passing: list[MetricSpec] = [
+        (lambda r, m: _p90(r.performance_details.passing.xa, m), 0.20, True, 0.35),
+        (lambda r, m: _p90(r.performance_details.passing.assists, m), 0.10, True, 0.35),
+        (lambda r, m: _p90(r.performance_details.passing.chances_created, m), 0.16, True, 2.5),
+        (lambda r, m: _p90(r.performance_details.passing.big_chances_created, m), 0.10, True, 0.5),
+        (lambda r, m: _p90(r.performance_details.passing.line_breaking_passes, m), 0.14, True, 10.0),
+        (lambda r, m: _p90(r.performance_details.passing.successful_passes, m), 0.10, True, 60.0),
+        (lambda r, m: _direct(r.performance_details.passing.successful_passes_pct, m), 0.10, True, 90.0),
+        (lambda r, m: _p90(r.performance_details.passing.accurate_long_balls, m), 0.04, True, 5.0),
+        (lambda r, m: _direct(r.performance_details.passing.accurate_long_balls_pct, m), 0.02, True, 70.0),
+        (lambda r, m: _p90(r.performance_details.passing.successful_crosses, m), 0.02, True, 2.0),
+        (lambda r, m: _direct(r.performance_details.passing.successful_crosses_pct, m), 0.02, True, 40.0),
+    ]
+
+    possession: list[MetricSpec] = [
+        (lambda r, m: _p90(r.performance_details.possession.duels_won, m), 0.18, True, 7.0),
+        (lambda r, m: _direct(r.performance_details.possession.duels_won_pct, m), 0.14, True, 65.0),
+        (lambda r, m: _p90(r.performance_details.possession.successful_dribbles, m), 0.14, True, 2.5),
+        (lambda r, m: _direct(r.performance_details.possession.successful_dribbles_pct, m), 0.08, True, 70.0),
+        (lambda r, m: _p90(r.performance_details.possession.touches, m), 0.12, True, 80.0),
+        (lambda r, m: _p90(r.performance_details.possession.touches_in_opp_box, m), 0.12, True, 6.0),
+        (lambda r, m: _p90(r.performance_details.possession.aerial_duels_won, m), 0.06, True, 3.0),
+        (lambda r, m: _direct(r.performance_details.possession.aerial_duels_won_pct, m), 0.06, True, 65.0),
+        (lambda r, m: _p90(r.performance_details.possession.fouls_won, m), 0.05, True, 2.5),
+        (lambda r, m: _p90(r.performance_details.possession.dispossessed, m), 0.05, False, 2.5),
+    ]
+
+    if pos == "GK":
+        defending: list[MetricSpec] = [
+            (lambda r, m: _direct(r.save_percentage, m), 0.30, True, 78.0),
+            (lambda r, m: _p90(r.goals_prevented, m), 0.25, True, 0.35),
+            (lambda r, m: _p90(r.saves if r.saves > 0 else None, m), 0.15, True, 4.0),
+            (lambda r, m: _p90(r.performance_details.defending.clean_sheets, m), 0.15, True, 0.45),
+            (lambda r, m: _p90(r.performance_details.defending.goals_conceded_on_pitch, m), 0.15, False, 2.2),
+        ]
+    else:
+        defending = [
+            (lambda r, m: _p90(r.performance_details.defending.defensive_contributions, m), 0.20, True, 10.0),
+            (lambda r, m: _p90(r.performance_details.defending.tackles, m), 0.14, True, 2.5),
+            (lambda r, m: _p90(r.performance_details.defending.interceptions, m), 0.14, True, 2.0),
+            (lambda r, m: _p90(r.performance_details.defending.recoveries, m), 0.14, True, 7.0),
+            (lambda r, m: _p90(r.performance_details.defending.clearances, m), 0.09, True, 5.0),
+            (lambda r, m: _p90(r.performance_details.defending.possession_won_final_3rd, m), 0.07, True, 1.2),
+            (lambda r, m: _p90(r.performance_details.defending.clean_sheets, m), 0.06, True, 0.4),
+            (lambda r, m: _p90(r.performance_details.defending.goals_conceded_on_pitch, m), 0.05, False, 2.2),
+            (lambda r, m: _p90(r.performance_details.defending.xg_against_on_pitch, m), 0.05, False, 2.2),
+            (lambda r, m: _p90(r.performance_details.defending.dribbled_past, m), 0.03, False, 2.0),
+            (lambda r, m: _p90(r.performance_details.defending.fouls_committed, m), 0.03, False, 2.2),
+        ]
+
+    discipline: list[MetricSpec] = [
+        (lambda r, m: _p90(r.performance_details.discipline.yellow_cards, m), 0.70, False, 0.45),
+        (lambda r, m: _p90(r.performance_details.discipline.red_cards, m), 0.30, False, 0.15),
+    ]
+
+    return {
+        "shooting": shooting,
+        "physical": physical,
+        "passing": passing,
+        "possession": possession,
+        "defending": defending,
+        "discipline": discipline,
+    }
+
+
+def _percentile_z_score(
+    value: float,
+    population: list[float],
+    higher_is_better: bool,
+    ref_high: float,
+) -> float:
+    """
+    Combine cohort percentile rank and clamped Z-score into a smooth 0..100 score.
+    Falls back cleanly to a domain reference scale when cohort size < 3 (e.g. unit tests).
+    """
+    if len(population) < 3:
+        ratio = _clamp(value / max(ref_high, 0.01), 0.0, 1.25)
+        base = _clamp(ratio * 80.0, 5.0, 98.0)
+        return base if higher_is_better else _clamp(100.0 - base, 5.0, 98.0)
+
+    n = len(population)
+    less = sum(1 for x in population if x < value)
+    equal = sum(1 for x in population if x == value)
+    pct_rank = ((less + 0.5 * equal) / n) * 100.0
+
+    mu = mean(population)
+    sd = pstdev(population)
+    if sd > 1e-9:
+        z = (value - mu) / sd
+        z_score = _clamp(50.0 + z * 18.0, 2.0, 98.0)
+    else:
+        z_score = 50.0
+
+    blended = 0.55 * pct_rank + 0.45 * z_score
+    return blended if higher_is_better else (100.0 - blended)
+
+
+def combine_category_scores(
+    category_scores: CategoryScores,
+    position: Position,
+) -> int:
+    """
+    Section 5.2: Position-dependent weighted combination of available category scores.
+    Missing (`None`) categories are dynamically redistributed across remaining available categories.
+    """
+    weights = POSITION_CATEGORY_WEIGHTS[position]
+    score_map = category_scores.model_dump()
+
+    weighted_sum = 0.0
+    available_weight = 0.0
+    for cat_name, weight in weights.items():
+        val = score_map.get(cat_name)
+        if val is not None:
+            weighted_sum += float(val) * weight
+            available_weight += weight
+
+    if available_weight <= 0.0:
+        return 0
+
+    return _clamp_int(weighted_sum / available_weight, 0, 100)
+
+
 def compute_luck_status(
     goals_actual: int,
     assists_actual: int,
     xg: float,
     xa: float,
+    has_expected_stats: bool = True,
 ) -> LuckStatus:
     """Section 4.C Luck-Check: diff = (goals + assists) - (xg + xa)."""
+    if not has_expected_stats:
+        return "FAIR"
     diff = (goals_actual + assists_actual) - (xg + xa)
     if diff > 2.0:
         return "OVERPERFORMING"
@@ -66,7 +242,7 @@ def compute_verdict(buy_score: int) -> Verdict:
 
 
 class ScoringEngine:
-    """Computes complete `PlayerRecord` entries for all Bundesliga players."""
+    """Computes complete `PlayerRecord` entries dynamically from live Bundesliga data."""
 
     def score_players(
         self,
@@ -77,8 +253,14 @@ class ScoringEngine:
         now_utc: datetime | None = None,
     ) -> list[PlayerRecord]:
         ref_date = (now_utc or datetime.now(timezone.utc)).date()
-        scored: list[PlayerRecord] = []
 
+        # Precompute position-relative metric & category-composite distributions across all live players
+        cohort_distributions = self._build_cohort_distributions(raw_players)
+        category_composites = self._build_category_composite_distributions(
+            raw_players, cohort_distributions
+        )
+
+        scored: list[PlayerRecord] = []
         for raw in raw_players:
             record = self.score_single_player(
                 raw=raw,
@@ -86,6 +268,8 @@ class ScoringEngine:
                 context=context,
                 press_items=press_by_key.get(player_match_key(raw.name, raw.team_short), []),
                 ref_date=ref_date,
+                cohort_distributions=cohort_distributions,
+                category_composites=category_composites,
             )
             scored.append(record)
 
@@ -99,6 +283,101 @@ class ScoringEngine:
         )
         return scored
 
+    def _compute_raw_category_composite(
+        self,
+        raw: RawPlayerStats,
+        cat_name: str,
+        pos_dists: dict[str, list[list[float]]],
+    ) -> float | None:
+        """Compute weighted average of individual metric scores for one category (None if no live data)."""
+        specs = _metric_specs_by_category(raw.position)[cat_name]
+        metric_pops = pos_dists.get(cat_name, [])
+        mins_90 = max(raw.minutes, 90) / 90.0
+
+        weighted_sum = 0.0
+        total_weight = 0.0
+        for idx, (extractor, weight, higher_is_better, ref_high) in enumerate(specs):
+            val = extractor(raw, mins_90)
+            if val is None or not math.isfinite(val):
+                continue
+            pop = metric_pops[idx] if idx < len(metric_pops) else []
+            m_score = _percentile_z_score(val, pop, higher_is_better, ref_high)
+            weighted_sum += m_score * weight
+            total_weight += weight
+
+        if total_weight <= 0.0:
+            return None
+        return weighted_sum / total_weight
+
+    def _build_category_composite_distributions(
+        self,
+        raw_players: list[RawPlayerStats],
+        cohort_distributions: dict[Position, dict[str, list[list[float]]]],
+    ) -> dict[Position, dict[str, list[float]]]:
+        """
+        Build cohort-wide distributions of each category's composite score so that the final
+        category score is a true position-relative 0..100 percentile/Z-score without variance compression.
+        """
+        result: dict[Position, dict[str, list[float]]] = {}
+        for pos in ("GK", "DEF", "MF", "FW"):
+            pos_players = [p for p in raw_players if p.position == pos and p.minutes > 0]
+            bench_180 = [p for p in pos_players if p.minutes >= 180]
+            bench_90 = [p for p in pos_players if p.minutes >= 90]
+            cohort = bench_180 if len(bench_180) >= 3 else (bench_90 if len(bench_90) >= 3 else pos_players)
+            pos_dists = cohort_distributions.get(pos, {})  # type: ignore[arg-type]
+
+            cat_map: dict[str, list[float]] = {}
+            for cat_name in CATEGORY_NAMES:
+                vals: list[float] = []
+                for p in cohort:
+                    comp = self._compute_raw_category_composite(p, cat_name, pos_dists)
+                    if comp is not None and math.isfinite(comp):
+                        vals.append(comp)
+                cat_map[cat_name] = vals
+            result[pos] = cat_map  # type: ignore[index]
+        return result
+
+    def _build_cohort_distributions(
+        self,
+        raw_players: list[RawPlayerStats],
+    ) -> dict[Position, dict[str, list[list[float]]]]:
+        """
+        For each position (`GK`, `DEF`, `MF`, `FW`) and each of the 6 categories,
+        collect live per-90 / rate value lists across active players of that position.
+        """
+        distributions: dict[Position, dict[str, list[list[float]]]] = {}
+
+        for pos in ("GK", "DEF", "MF", "FW"):
+            pos_players = [p for p in raw_players if p.position == pos and p.minutes > 0]
+            # Prefer players with >= 180 minutes (or >= 90) so short cameos never skew cohort stats
+            bench_180 = [p for p in pos_players if p.minutes >= 180]
+            bench_90 = [p for p in pos_players if p.minutes >= 90]
+            if len(bench_180) >= 3:
+                cohort = bench_180
+            elif len(bench_90) >= 3:
+                cohort = bench_90
+            else:
+                cohort = pos_players
+
+            specs_by_cat = _metric_specs_by_category(pos)  # type: ignore[arg-type]
+            cat_dists: dict[str, list[list[float]]] = {}
+
+            for cat_name, specs in specs_by_cat.items():
+                metric_lists: list[list[float]] = []
+                for extractor, _, _, _ in specs:
+                    vals: list[float] = []
+                    for p in cohort:
+                        mins_90 = max(p.minutes, 90) / 90.0
+                        v = extractor(p, mins_90)
+                        if v is not None and math.isfinite(v):
+                            vals.append(v)
+                    metric_lists.append(vals)
+                cat_dists[cat_name] = metric_lists
+
+            distributions[pos] = cat_dists  # type: ignore[index]
+
+        return distributions
+
     def score_single_player(
         self,
         raw: RawPlayerStats,
@@ -106,6 +385,8 @@ class ScoringEngine:
         context: ContextBundle,
         press_items: list[PressItem],
         ref_date: date,
+        cohort_distributions: dict[Position, dict[str, list[list[float]]]] | None = None,
+        category_composites: dict[Position, dict[str, list[float]]] | None = None,
     ) -> PlayerRecord:
         p_key = player_match_key(raw.name, raw.team_short)
         name_simple = normalize_ascii_simple(raw.name)
@@ -115,7 +396,6 @@ class ScoringEngine:
         is_self_injured = p_key in context.self_injured_keys
         injured_competitors = context.injured_competitors_by_player_key.get(p_key, [])
         upcoming_bl = schedule.upcoming_bl_by_team.get(raw.team_short, [])[:4]
-        upcoming_other = schedule.upcoming_other_by_team.get(raw.team_short, [])
         rest_days = schedule.rest_days_by_team.get(raw.team_short, 7)
         next_bl_date_str = schedule.next_bl_date_by_team.get(raw.team_short)
         next_bl_date = date.fromisoformat(next_bl_date_str) if next_bl_date_str else None
@@ -144,30 +424,30 @@ class ScoringEngine:
             is_self_injured=is_self_injured,
         )
 
-        # C. Position-normalized Performance-Index & proxy Kickbase stats
-        is_set_piece = (
-            name_simple in context.overrides.set_piece_takers
-            or (raw.goals - raw.npg >= 2 and raw.data_source == "understat")
-        )
-        manual_mv_mio = context.overrides.market_values_mio.get(name_simple)
+        # C. Dynamic 6-category Performance-Index (no Kickbase point estimates!)
+        is_set_piece = name_simple in context.overrides.set_piece_takers
         performance = self._compute_performance(
             raw=raw,
-            standing=standing,
-            team_matches=team_matches,
             is_set_piece_override=is_set_piece,
-            manual_mv_mio=manual_mv_mio,
+            cohort_distributions=cohort_distributions,
+            category_composites=category_composites,
         )
 
-        # Context: yellow cards & suspension risk (4, 9, 14 yellow cards in Bundesliga)
-        suspension_risk = raw.yellow_cards in (4, 9, 14)
+        # Context: yellow cards & suspension risk (4, 9, 14 in Bundesliga)
+        yellow_cards = (
+            raw.performance_details.discipline.yellow_cards
+            if raw.performance_details.discipline.yellow_cards is not None
+            else raw.yellow_cards
+        )
+        suspension_risk = yellow_cards in (4, 9, 14)
         player_context = PlayerContext(
-            yellow_cards=raw.yellow_cards,
+            yellow_cards=yellow_cards,
             suspension_risk=suspension_risk,
             injured_competitors=injured_competitors,
             upcoming_bundesliga=upcoming_bl,
         )
 
-        # E. Weighted Buy-Score & Verdict
+        # E. Weighted Buy-Score & Verdict (index_score = 30% factor)
         buy_score = self._compute_buy_score(
             startelf_prob=startelf_prob,
             workload=workload,
@@ -231,7 +511,6 @@ class ScoringEngine:
         cutoff_14 = ref_date - timedelta(days=14)
         cutoff_5 = ref_date - timedelta(days=5)
 
-        # Merge exact player appearances with team schedule fixtures (so 0-min rested matches appear!)
         merged_by_key: dict[tuple[str, str], RecentMatch] = {}
 
         for app in raw.recent_appearances:
@@ -251,7 +530,6 @@ class ScoringEngine:
             key = (fx.date, fx.competition)
             if key not in merged_by_key:
                 if has_exact_boxscores:
-                    # Player was not in boxscore / unused sub -> 0 minutes played
                     merged_by_key[key] = RecentMatch(
                         date=fx.date,
                         competition=fx.competition,
@@ -260,8 +538,6 @@ class ScoringEngine:
                         started=False,
                     )
                 else:
-                    # Graceful fallback when no match-by-match boxscores are available:
-                    # estimate from season average minutes per game
                     avg_min = (raw.minutes / raw.games) if raw.games > 0 else 0.0
                     est_min = 0 if is_self_injured else int(round(_clamp(avg_min, 0.0, 90.0)))
                     merged_by_key[key] = RecentMatch(
@@ -274,19 +550,16 @@ class ScoringEngine:
 
         all_recent = sorted(merged_by_key.values(), key=lambda m: m.date, reverse=True)
 
-        # Count recent Bundesliga starts (last 5 BL matches in appearance window)
         bl_history = [m for m in all_recent if m.competition == "Bundesliga"][:5]
         recent_bl_count = len(bl_history)
         recent_bl_starts = sum(1 for m in bl_history if m.started)
 
-        # Last 14 days matches for output & minutes sums
         last_14_matches = [m for m in all_recent if date.fromisoformat(m.date) >= cutoff_14]
         minutes_7 = sum(
             m.minutes_played for m in last_14_matches if date.fromisoformat(m.date) >= cutoff_7
         )
         minutes_14 = sum(m.minutes_played for m in last_14_matches)
 
-        # Non-Bundesliga load & rest-bonus detection
         non_bl_last_5 = [
             m
             for m in last_14_matches
@@ -306,7 +579,6 @@ class ScoringEngine:
                 if abs((date.fromisoformat(u.date) - next_bl_date).days) <= 4:
                     has_non_bl_near_next_bl = True
 
-        # Risk level rules (Section 4.A)
         if (minutes_7 >= 155 and rest_days <= 3) or recent_non_bl_heavy:
             risk_level: RiskLevel = "HIGH"
         elif minutes_7 >= 90 and has_non_bl_near_next_bl:
@@ -314,7 +586,6 @@ class ScoringEngine:
         else:
             risk_level = "LOW"
 
-        # Schonungs-Bonus (Section 4.A)
         avg_bl_minutes = (raw.minutes / raw.games) if raw.games > 0 else 0.0
         is_regular_starter = raw.games >= 3 and avg_bl_minutes >= 60.0
         rest_bonus = (
@@ -350,14 +621,12 @@ class ScoringEngine:
         has_injured_competitor: bool,
         is_self_injured: bool,
     ) -> int:
-        # Season start rate baseline
         season_start_ratio = _clamp(raw.starts / max(team_matches, 1), 0.0, 1.0)
         season_base = 5.0 + season_start_ratio * 85.0
 
-        # Recent 5 BL matches start rate (primary signal when >= 2 recent BL games recorded)
         if recent_bl_count >= 2:
             recent_ratio = recent_bl_starts / recent_bl_count
-            recent_base = 8.0 + recent_ratio * 82.0  # 5/5 -> 90%, 0/5 -> 8%
+            recent_base = 8.0 + recent_ratio * 82.0
             weight_recent = 0.78 if recent_bl_count >= 4 else 0.62
             prob = weight_recent * recent_base + (1.0 - weight_recent) * season_base
         else:
@@ -366,7 +635,6 @@ class ScoringEngine:
         if raw.games == 0 and recent_bl_starts == 0:
             prob = 5.0
 
-        # Exact Section 4.B adjustments
         if workload.rest_bonus:
             prob += 8.0
         if workload.risk_level == "HIGH":
@@ -384,172 +652,107 @@ class ScoringEngine:
         return _clamp_int(prob, 0, 98)
 
     # ------------------------------------------------------------------
-    # Section 4.C: Performance Index, Proxy Points & Luck Check
+    # Section 5: Dynamic 6-Category Performance-Index (Live FotMob / Fallback)
     # ------------------------------------------------------------------
 
     def _compute_performance(
         self,
         raw: RawPlayerStats,
-        standing: TeamStanding | None,
-        team_matches: int,
         is_set_piece_override: bool,
-        manual_mv_mio: float | None,
+        cohort_distributions: dict[Position, dict[str, list[list[float]]]] | None,
+        category_composites: dict[Position, dict[str, list[float]]] | None = None,
     ) -> Performance:
-        if raw.games <= 0 or raw.minutes <= 0:
+        details = raw.performance_details
+        minutes = max(0, raw.minutes)
+        matches = max(0, raw.games)
+
+        goals_actual = details.shooting.goals if details.shooting.goals is not None else raw.goals
+        assists_actual = details.passing.assists if details.passing.assists is not None else raw.assists
+        xg_val = details.shooting.xg if details.shooting.xg is not None else raw.xg
+        xa_val = details.passing.xa if details.passing.xa is not None else raw.xa
+        has_expected = details.shooting.xg is not None or details.passing.xa is not None
+
+        if minutes <= 0 or matches <= 0:
             return Performance(
                 index_score=0,
-                avg_points_last_5=0,
-                avg_raw_points_last_5=0,
-                points_per_million=0.0,
+                data_source=raw.performance_source,
+                minutes_played_season=0,
+                matches_played_season=0,
+                luck_status="FAIR",
                 goals_actual=0,
                 xg=0.0,
                 assists_actual=0,
                 xa=0.0,
-                luck_status="FAIR",
-                key_metrics=KeyMetrics(
-                    pass_accuracy_pct=0.0,
-                    duels_won_pct=0.0,
-                    shots_per_90=0.0,
-                    key_passes_per_90=0.0,
-                    set_piece_taker=is_set_piece_override,
-                ),
+                set_piece_taker=is_set_piece_override,
+                category_scores=CategoryScores(),
+                details=details,
             )
 
-        # Smooth per-90 denominator to avoid tiny-sample spikes (< 180 min)
-        effective_90s = max(raw.minutes, 135) / 90.0
-        xg_xa_per_90 = (raw.xg + raw.xa) / effective_90s
-        shots_per_90 = round(raw.shots / effective_90s, 1)
-        key_passes_per_90 = round(raw.key_passes / effective_90s, 1)
-        minutes_share = _clamp(raw.minutes / max(team_matches * 90.0, 90.0), 0.0, 1.0)
+        mins_90 = max(minutes, 90) / 90.0
+        # Slight damping for low-minute samples (< 180 season minutes)
+        sample_damp = 1.0 if minutes >= 180 else _clamp(0.45 + 0.55 * (minutes / 180.0), 0.45, 1.0)
 
-        # Team defensive / control strength from OpenLigaDB standings
-        ga_per_game = (
-            standing.goals_against / max(standing.matches, 1) if standing else 1.5
+        pos_dists = (cohort_distributions or {}).get(raw.position, {})
+        pos_comp_dists = (category_composites or {}).get(raw.position, {})
+
+        cat_results: dict[str, int | None] = {}
+        for cat_name in CATEGORY_NAMES:
+            raw_cat_score = self._compute_raw_category_composite(raw, cat_name, pos_dists)
+            if raw_cat_score is None:
+                cat_results[cat_name] = None
+                continue
+
+            # Re-rank category composite across position cohort (eliminates multi-metric variance compression)
+            comp_pop = pos_comp_dists.get(cat_name, [])
+            if len(comp_pop) >= 3:
+                scaled_cat = _percentile_z_score(raw_cat_score, comp_pop, True, 85.0)
+            else:
+                scaled_cat = raw_cat_score
+
+            # Dampen small-sample (< 180 min) scores smoothly toward baseline 40
+            damped = 40.0 + (scaled_cat - 40.0) * sample_damp
+            if minutes < 180:
+                damped *= 0.80 + 0.20 * (minutes / 180.0)
+            cat_results[cat_name] = _clamp_int(damped, 0, 100)
+
+        category_scores = CategoryScores(**cat_results)
+        index_score = combine_category_scores(category_scores, raw.position)
+
+        # Infer set-piece taker from overrides or live crossing/chance-creation rates
+        chances_p90 = _p90(details.passing.chances_created, mins_90) or 0.0
+        crosses_p90 = _p90(details.passing.successful_crosses, mins_90) or 0.0
+        has_penalties = (
+            details.shooting.xg is not None
+            and details.shooting.non_penalty_xg is not None
+            and (details.shooting.xg - details.shooting.non_penalty_xg) >= 0.7
         )
-        team_def_score = _clamp((2.6 - ga_per_game) / 1.9, 0.0, 1.0)
-        team_att_score = _clamp(
-            (standing.goals / max(standing.matches, 1)) / 2.5 if standing else 0.55,
-            0.0,
-            1.0,
-        )
-
-        # Position-normalized index_score (0..100)
-        pos: Position = raw.position
-        if pos == "GK":
-            saves_per_90 = raw.saves / effective_90s
-            saves_norm = _clamp(saves_per_90 / 4.0, 0.0, 1.0)
-            raw_index = (
-                0.42 * minutes_share
-                + 0.33 * team_def_score
-                + 0.25 * saves_norm
-            ) * 100.0
-        elif pos == "DEF":
-            xg_xa_norm = _clamp(xg_xa_per_90 / 0.24, 0.0, 1.0)
-            kp_norm = _clamp(key_passes_per_90 / 1.4, 0.0, 1.0)
-            shots_norm = _clamp(shots_per_90 / 1.1, 0.0, 1.0)
-            raw_index = (
-                0.36 * minutes_share
-                + 0.26 * team_def_score
-                + 0.16 * xg_xa_norm
-                + 0.14 * kp_norm
-                + 0.08 * shots_norm
-            ) * 100.0
-        elif pos == "MF":
-            xg_xa_norm = _clamp(xg_xa_per_90 / 0.58, 0.0, 1.0)
-            kp_norm = _clamp(key_passes_per_90 / 2.5, 0.0, 1.0)
-            shots_norm = _clamp(shots_per_90 / 2.4, 0.0, 1.0)
-            buildup_bonus = (
-                _clamp((raw.xg_buildup / effective_90s) / 0.55, 0.0, 1.0)
-                if raw.xg_buildup > 0
-                else (0.5 * team_att_score + 0.5 * minutes_share)
-            )
-            raw_index = (
-                0.28 * minutes_share
-                + 0.28 * xg_xa_norm
-                + 0.20 * kp_norm
-                + 0.12 * shots_norm
-                + 0.12 * buildup_bonus
-            ) * 100.0
-        else:  # FW
-            xg_xa_norm = _clamp(xg_xa_per_90 / 0.85, 0.0, 1.0)
-            shots_norm = _clamp(shots_per_90 / 3.6, 0.0, 1.0)
-            kp_norm = _clamp(key_passes_per_90 / 2.0, 0.0, 1.0)
-            raw_index = (
-                0.24 * minutes_share
-                + 0.42 * xg_xa_norm
-                + 0.20 * shots_norm
-                + 0.14 * kp_norm
-            ) * 100.0
-
-        # Small reliability dampener for low total minutes (< 270 min)
-        sample_factor = _clamp(0.55 + 0.45 * (raw.minutes / 270.0), 0.55, 1.0)
-        index_score = _clamp_int(raw_index * sample_factor, 10, 99)
-
-        # Realistic Kickbase proxy points (raw & total)
-        raw_base_by_pos = {"GK": 68, "DEF": 64, "MF": 66, "FW": 44}[pos]
-        avg_raw_points = _clamp_int(
-            (raw_base_by_pos * (0.45 + 0.85 * (index_score / 100.0)))
-            * (0.55 + 0.45 * minutes_share),
-            8,
-            130,
-        )
-        scorer_bonus = (
-            ((raw.goals * 26.0 + raw.assists * 16.0) / max(raw.games, 1))
-            + team_att_score * 18.0
-        )
-        avg_total_points = _clamp_int(avg_raw_points + scorer_bonus, avg_raw_points, 225)
-
-        # Points per million (exact if manual MV provided, otherwise realistic Kickbase MV proxy)
-        if manual_mv_mio and manual_mv_mio > 0:
-            est_mv_mio = manual_mv_mio
-        else:
-            est_mv_mio = _clamp(
-                1.5 + ((index_score / 100.0) ** 2.3) * 44.0 * (0.4 + 0.6 * minutes_share),
-                1.0,
-                65.0,
-            )
-        ppm = round(_clamp(avg_total_points / (est_mv_mio * 1.15), 0.5, 15.0), 1)
-
-        # Calibrated pass accuracy & duel percentage approximations (strictly finite)
-        pass_base = {"GK": 76.0, "DEF": 84.5, "MF": 82.0, "FW": 74.5}[pos]
-        pass_acc = round(
-            _clamp(pass_base + (team_att_score - 0.5) * 9.0 + (index_score - 55) * 0.08, 62.0, 94.5),
-            1,
-        )
-        duel_base = {"GK": 72.0, "DEF": 58.0, "MF": 51.5, "FW": 45.5}[pos]
-        duels_won = round(
-            _clamp(duel_base + (index_score - 55) * 0.14 + (team_def_score - 0.5) * 6.0, 35.0, 82.0),
-            1,
-        )
-
-        set_piece_taker = is_set_piece_override or (
-            key_passes_per_90 >= 2.2 and raw.minutes >= 270 and pos in ("MF", "DEF")
+        set_piece_taker = (
+            is_set_piece_override
+            or has_penalties
+            or (minutes >= 270 and (chances_p90 >= 2.2 or crosses_p90 >= 1.5))
         )
 
         luck_status = compute_luck_status(
-            goals_actual=raw.goals,
-            assists_actual=raw.assists,
-            xg=raw.xg,
-            xa=raw.xa,
+            goals_actual=goals_actual,
+            assists_actual=assists_actual,
+            xg=xg_val,
+            xa=xa_val,
+            has_expected_stats=has_expected,
         )
 
         return Performance(
             index_score=index_score,
-            avg_points_last_5=avg_total_points,
-            avg_raw_points_last_5=avg_raw_points,
-            points_per_million=ppm,
-            goals_actual=raw.goals,
-            xg=round(raw.xg, 2),
-            assists_actual=raw.assists,
-            xa=round(raw.xa, 2),
+            data_source=raw.performance_source,
+            minutes_played_season=minutes,
+            matches_played_season=matches,
             luck_status=luck_status,
-            key_metrics=KeyMetrics(
-                pass_accuracy_pct=pass_acc,
-                duels_won_pct=duels_won,
-                shots_per_90=shots_per_90,
-                key_passes_per_90=key_passes_per_90,
-                set_piece_taker=set_piece_taker,
-            ),
+            goals_actual=goals_actual,
+            xg=round(max(0.0, xg_val), 2),
+            assists_actual=assists_actual,
+            xa=round(max(0.0, xa_val), 2),
+            set_piece_taker=set_piece_taker,
+            category_scores=category_scores,
+            details=details,
         )
 
     # ------------------------------------------------------------------
@@ -587,7 +790,6 @@ class ScoringEngine:
         # 3. Spielplan-Score der nächsten 3-4 BL-Spiele (20%)
         if upcoming_bl:
             avg_diff = sum(fx.difficulty for fx in upcoming_bl[:4]) / len(upcoming_bl[:4])
-            # diff=1 -> ~96, diff=3 -> ~55, diff=5 -> ~14
             schedule_component = _clamp(116.5 - avg_diff * 20.5, 10.0, 98.0)
         else:
             schedule_component = 55.0
@@ -676,9 +878,9 @@ class ScoringEngine:
         elif startelf_prob <= 35:
             negatives.append("geringe Startelf-Chance")
 
-        if performance.index_score >= 75:
+        if performance.index_score >= 72:
             positives.append("starker Performance-Index")
-        elif performance.index_score <= 40:
+        elif performance.index_score <= 38:
             negatives.append("schwacher Performance-Trend")
 
         if performance.luck_status == "UNDERPERFORMING":
@@ -707,7 +909,11 @@ class ScoringEngine:
 
         if verdict == "BUY":
             drivers = positives[:2] or ["starke Gesamtwertung", "solide Startelf-Aussichten"]
-            reason = f"{_ucfirst(drivers[0])} und {drivers[1]}." if len(drivers) >= 2 else f"{_ucfirst(drivers[0])}."
+            reason = (
+                f"{_ucfirst(drivers[0])} und {drivers[1]}."
+                if len(drivers) >= 2
+                else f"{_ucfirst(drivers[0])}."
+            )
         elif verdict == "AVOID":
             drivers = negatives[:2] or ["geringe Einsatzchancen", "unterdurchschnittlicher Index"]
             reason = (

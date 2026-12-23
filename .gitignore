@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Umgebungsvariablen (niemals API-Keys committen!)
+.env
+.env.local
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+*.log
