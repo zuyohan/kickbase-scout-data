@@ -43,6 +43,8 @@ from src.config import (
 from src.models import (
     DefendingDetails,
     DisciplineDetails,
+    DistributionDetails,
+    GoalkeepingDetails,
     PassingDetails,
     PerformanceDetails,
     PlayerAppearance,
@@ -196,6 +198,69 @@ _FOTMOB_TITLE_FALLBACK_MAP: dict[str, tuple[str, str, str]] = {
     "red cards": ("discipline", "red_cards", "int"),
 }
 
+# Exact FotMob Goalkeeper localizedTitleId -> (gk_bucket, field_name, value_type)
+# Verified directly against live FotMob Bundesliga goalkeeper SSR pages (league 54)
+_FOTMOB_GK_STAT_MAP: dict[str, tuple[str, str, str]] = {
+    # Goalkeeping ("Torwartstatistiken")
+    "saves": ("goalkeeping", "saves", "int"),
+    "save_percentage": ("goalkeeping", "save_percentage", "float"),
+    "goals_conceded": ("goalkeeping", "goals_conceded", "int"),
+    "goals_conceded_while_on_pitch": ("goalkeeping", "goals_conceded", "int"),
+    "goals_prevented": ("goalkeeping", "goals_prevented", "signed_float"),
+    "clean_sheet_team_title": ("goalkeeping", "clean_sheets", "int"),
+    "clean_sheet_title": ("goalkeeping", "clean_sheets", "int"),
+    "clean_sheets": ("goalkeeping", "clean_sheets", "int"),
+    "penalty_saves": ("goalkeeping", "penalties_saved", "int"),
+    "penalties_saved": ("goalkeeping", "penalties_saved", "int"),
+    "penalty_goals_conceded": ("goalkeeping", "penalties_conceded", "int"),
+    "penalties_conceded": ("goalkeeping", "penalties_conceded", "int"),
+    "penalties_faced": ("goalkeeping", "penalties_conceded", "int"),
+    "penalty_save_percent": ("goalkeeping", "penalty_save_percentage", "float"),
+    "penalty_save_percentage": ("goalkeeping", "penalty_save_percentage", "float"),
+    "error_led_to_goal": ("goalkeeping", "errors_led_to_goal", "int"),
+    "errors_led_to_goal": ("goalkeeping", "errors_led_to_goal", "int"),
+    "keeper_sweeper": ("goalkeeping", "acted_as_sweeper", "int"),
+    "acted_as_sweeper": ("goalkeeping", "acted_as_sweeper", "int"),
+    "keeper_high_claim": ("goalkeeping", "high_claims", "int"),
+    "high_claims": ("goalkeeping", "high_claims", "int"),
+    # Distribution ("Ballabgaben")
+    "successful_passes": ("distribution", "successful_passes", "int"),
+    "accurate_passes": ("distribution", "successful_passes", "int"),
+    "successful_passes_accuracy": ("distribution", "pass_accuracy_pct", "float"),
+    "long_balls_accurate": ("distribution", "accurate_long_balls", "int"),
+    "accurate_long_balls": ("distribution", "accurate_long_balls", "int"),
+    "long_ball_succeeeded_accuracy": ("distribution", "long_ball_accuracy_pct", "float"),
+    "long_ball_succeeded_accuracy": ("distribution", "long_ball_accuracy_pct", "float"),
+    "expected_assists": ("distribution", "expected_assists", "float"),
+    # Discipline ("Strafen")
+    "yellow_cards": ("discipline", "yellow_cards", "int"),
+    "red_cards": ("discipline", "red_cards", "int"),
+}
+
+_FOTMOB_GK_TITLE_FALLBACK_MAP: dict[str, tuple[str, str, str]] = {
+    "saves": ("goalkeeping", "saves", "int"),
+    "save percentage": ("goalkeeping", "save_percentage", "float"),
+    "goals conceded": ("goalkeeping", "goals_conceded", "int"),
+    "goals prevented": ("goalkeeping", "goals_prevented", "signed_float"),
+    "clean sheets": ("goalkeeping", "clean_sheets", "int"),
+    "penalty saves": ("goalkeeping", "penalties_saved", "int"),
+    "penalties saved": ("goalkeeping", "penalties_saved", "int"),
+    "penalties conceded": ("goalkeeping", "penalties_conceded", "int"),
+    "penalty saves %": ("goalkeeping", "penalty_save_percentage", "float"),
+    "error led to goal": ("goalkeeping", "errors_led_to_goal", "int"),
+    "errors led to goal": ("goalkeeping", "errors_led_to_goal", "int"),
+    "acted as sweeper": ("goalkeeping", "acted_as_sweeper", "int"),
+    "high claims": ("goalkeeping", "high_claims", "int"),
+    "accurate passes": ("distribution", "successful_passes", "int"),
+    "pass accuracy": ("distribution", "pass_accuracy_pct", "float"),
+    "accurate long balls": ("distribution", "accurate_long_balls", "int"),
+    "long ball accuracy": ("distribution", "long_ball_accuracy_pct", "float"),
+    "xa": ("distribution", "expected_assists", "float"),
+    "expected assists": ("distribution", "expected_assists", "float"),
+    "yellow cards": ("discipline", "yellow_cards", "int"),
+    "red cards": ("discipline", "red_cards", "int"),
+}
+
 
 def _parse_int_value(raw: Any) -> int | None:
     if raw is None or isinstance(raw, bool):
@@ -221,6 +286,19 @@ def _parse_float_value(raw: Any) -> float | None:
     if not m:
         return None
     return max(0.0, round(float(m.group(0)), 2))
+
+
+def _parse_signed_float_value(raw: Any) -> float | None:
+    """Parse finite float preserving negative sign (required for `goals_prevented`, e.g. -2.15)."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return round(float(raw), 2)
+    text = str(raw).strip().replace("%", "").replace(",", ".").replace("−", "-")
+    m = re.search(r"[+-]?\d+(?:\.\d+)?", text)
+    if not m:
+        return None
+    return round(float(m.group(0)), 2)
 
 
 _VALID_POSITIONS: set[str] = {"GK", "DEF", "MID", "FWD"}
@@ -509,8 +587,14 @@ def parse_fotmob_player_page_data(
     if not isinstance(fs, dict):
         return False
 
-    # 1. Top stat card: exact matches, starts, minutes, goals, assists, rating
+    # 1. Top stat card: exact matches, starts, minutes, goals, assists, rating (+ GK saved_penalties backup)
     top_card = fs.get("topStatCard") or {}
+    top_pen_saved: int | None = None
+    top_pen_conceded: int | None = None
+    top_pen_pct: float | None = None
+    top_clean_sheets: int | None = None
+    top_goals_conceded: int | None = None
+
     for item in top_card.get("items") or []:
         if not isinstance(item, dict):
             continue
@@ -540,8 +624,21 @@ def parse_fotmob_player_page_data(
             parsed = _parse_int_value(val)
             if parsed is not None:
                 base_record.assists = parsed
+        elif loc in ("clean_sheet_title", "clean_sheet_team_title", "clean_sheets"):
+            top_clean_sheets = _parse_int_value(val)
+        elif loc == "goals_conceded":
+            top_goals_conceded = _parse_int_value(val)
+        elif loc == "saved_penalties" and isinstance(val, str):
+            m_pen = re.match(r"^\s*(\d+)\s*/\s*(\d+)\s*$", val)
+            if m_pen:
+                saved_n = int(m_pen.group(1))
+                faced_n = int(m_pen.group(2))
+                top_pen_saved = saved_n
+                top_pen_conceded = max(0, faced_n - saved_n)
+                if faced_n > 0:
+                    top_pen_pct = round((saved_n / faced_n) * 100.0, 1)
 
-    # 2. Detailed 5-category statsSection
+    # 2. Detailed statsSection (dedicated 3-category GK branch vs. unchanged 5-category outfield branch)
     stats_section = fs.get("statsSection")
     if not isinstance(stats_section, dict):
         return False
@@ -549,98 +646,215 @@ def parse_fotmob_player_page_data(
     if not isinstance(categories, list) or not categories:
         return False
 
-    cat_buckets: dict[str, dict[str, Any]] = {
-        "shooting": {},
-        "passing": {},
-        "possession": {},
-        "defending": {},
-        "discipline": {},
-    }
-
-    parsed_any = False
-    for cat in categories:
-        if not isinstance(cat, dict):
-            continue
-        for stat in cat.get("items") or []:
-            if not isinstance(stat, dict):
-                continue
-            loc = str(stat.get("localizedTitleId") or "").strip().lower()
-            title = str(stat.get("title") or "").strip().lower()
-            raw_val = stat.get("statValue")
-
-            # Goalkeeper-specific extras stored on RawPlayerStats for GK defending score
-            if loc == "saves":
-                v_int = _parse_int_value(raw_val)
-                if v_int is not None:
-                    base_record.saves = v_int
-                    parsed_any = True
-                continue
-            if loc == "save_percentage":
-                v_flt = _parse_float_value(raw_val)
-                if v_flt is not None:
-                    base_record.save_percentage = v_flt
-                    parsed_any = True
-                continue
-            if loc == "goals_prevented":
-                # goals_prevented can be negative!
-                try:
-                    base_record.goals_prevented = round(float(str(raw_val).replace(",", ".")), 2)
-                    parsed_any = True
-                except (ValueError, TypeError):
-                    pass
-                continue
-
-            mapping = _FOTMOB_STAT_MAP.get(loc) or _FOTMOB_TITLE_FALLBACK_MAP.get(title)
-            if not mapping:
-                continue
-            bucket_name, field_name, val_type = mapping
-            parsed_val = _parse_int_value(raw_val) if val_type == "int" else _parse_float_value(raw_val)
-            if parsed_val is not None:
-                cat_buckets[bucket_name][field_name] = parsed_val
-                parsed_any = True
-
-    if not parsed_any:
-        return False
-
-    # Merge into existing details (preserving any earlier CDN values only where SSR didn't provide them)
-    existing = base_record.performance_details
-    shooting = ShootingDetails(**{**existing.shooting.model_dump(), **cat_buckets["shooting"]})
-    passing = PassingDetails(**{**existing.passing.model_dump(), **cat_buckets["passing"]})
-    possession = PossessionDetails(**{**existing.possession.model_dump(), **cat_buckets["possession"]})
-    defending = DefendingDetails(**{**existing.defending.model_dump(), **cat_buckets["defending"]})
-    discipline = DisciplineDetails(**{**existing.discipline.model_dump(), **cat_buckets["discipline"]})
-
-    base_record.performance_details = PerformanceDetails(
-        shooting=shooting,
-        passing=passing,
-        possession=possession,
-        defending=defending,
-        discipline=discipline,
+    has_gk_section = any(
+        isinstance(c, dict)
+        and (
+            str(c.get("localizedTitleId") or "").strip().lower() == "goalkeeping"
+            or str(c.get("title") or "").strip().lower() == "goalkeeping"
+        )
+        for c in categories
     )
+    is_gk = base_record.position == "GK" or has_gk_section
 
-    # Sync top-level summary fields strictly from live FotMob stats
-    if shooting.goals is not None:
-        base_record.goals = shooting.goals
-    if shooting.xg is not None:
-        base_record.xg = shooting.xg
-    if shooting.shots is not None:
-        base_record.shots = shooting.shots
-    if shooting.shots_on_target is not None:
-        base_record.shots_on_target = shooting.shots_on_target
-    if passing.assists is not None:
-        base_record.assists = passing.assists
-    if passing.xa is not None:
-        base_record.xa = passing.xa
-    if passing.chances_created is not None:
-        base_record.key_passes = passing.chances_created
-    if discipline.yellow_cards is not None:
-        base_record.yellow_cards = discipline.yellow_cards
-    if discipline.red_cards is not None:
-        base_record.red_cards = discipline.red_cards
-    if defending.goals_conceded_on_pitch is not None:
-        base_record.goals_conceded = defending.goals_conceded_on_pitch
-    if possession.fouls_won is not None:
-        base_record.fouls_suffered = possession.fouls_won
+    if is_gk:
+        gk_buckets: dict[str, dict[str, Any]] = {
+            "goalkeeping": {},
+            "distribution": {},
+            "discipline": {},
+        }
+        parsed_any = False
+        for cat in categories:
+            if not isinstance(cat, dict):
+                continue
+            for stat in cat.get("items") or []:
+                if not isinstance(stat, dict):
+                    continue
+                loc = str(stat.get("localizedTitleId") or "").strip().lower()
+                title = str(stat.get("title") or "").strip().lower()
+                raw_val = stat.get("statValue")
+
+                mapping = _FOTMOB_GK_STAT_MAP.get(loc) or _FOTMOB_GK_TITLE_FALLBACK_MAP.get(title)
+                if not mapping:
+                    continue
+                bucket_name, field_name, val_type = mapping
+                if val_type == "int":
+                    parsed_val: Any = _parse_int_value(raw_val)
+                elif val_type == "signed_float":
+                    parsed_val = _parse_signed_float_value(raw_val)
+                else:
+                    parsed_val = _parse_float_value(raw_val)
+
+                if parsed_val is not None:
+                    gk_buckets[bucket_name][field_name] = parsed_val
+                    parsed_any = True
+
+        if not parsed_any:
+            return False
+
+        # Supplement penalty / clean_sheets / goals_conceded from topStatCard only when omitted in statsSection
+        gk_b = gk_buckets["goalkeeping"]
+        if "clean_sheets" not in gk_b and top_clean_sheets is not None:
+            gk_b["clean_sheets"] = top_clean_sheets
+        if "goals_conceded" not in gk_b and top_goals_conceded is not None:
+            gk_b["goals_conceded"] = top_goals_conceded
+        if "penalties_saved" not in gk_b and top_pen_saved is not None:
+            gk_b["penalties_saved"] = top_pen_saved
+        if "penalties_conceded" not in gk_b and top_pen_conceded is not None:
+            gk_b["penalties_conceded"] = top_pen_conceded
+        if "penalty_save_percentage" not in gk_b and top_pen_pct is not None:
+            gk_b["penalty_save_percentage"] = top_pen_pct
+
+        existing = base_record.performance_details
+        prev_gk = existing.goalkeeping.model_dump() if existing.goalkeeping else {}
+        prev_dist = existing.distribution.model_dump() if existing.distribution else {}
+        goalkeeping = GoalkeepingDetails(**{**prev_gk, **gk_b})
+        distribution = DistributionDetails(**{**prev_dist, **gk_buckets["distribution"]})
+        discipline = DisciplineDetails(**{**existing.discipline.model_dump(), **gk_buckets["discipline"]})
+
+        # Keep overlapping backward-compatible fields in `passing` & `defending` synced for legacy readers
+        passing = PassingDetails(
+            **{
+                **existing.passing.model_dump(),
+                **(
+                    {"successful_passes": distribution.successful_passes}
+                    if distribution.successful_passes is not None
+                    else {}
+                ),
+                **(
+                    {"successful_passes_pct": distribution.pass_accuracy_pct}
+                    if distribution.pass_accuracy_pct is not None
+                    else {}
+                ),
+                **(
+                    {"accurate_long_balls": distribution.accurate_long_balls}
+                    if distribution.accurate_long_balls is not None
+                    else {}
+                ),
+                **(
+                    {"accurate_long_balls_pct": distribution.long_ball_accuracy_pct}
+                    if distribution.long_ball_accuracy_pct is not None
+                    else {}
+                ),
+                **(
+                    {"xa": distribution.expected_assists}
+                    if distribution.expected_assists is not None
+                    else {}
+                ),
+            }
+        )
+        defending = DefendingDetails(
+            **{
+                **existing.defending.model_dump(),
+                **(
+                    {"clean_sheets": goalkeeping.clean_sheets}
+                    if goalkeeping.clean_sheets is not None
+                    else {}
+                ),
+                **(
+                    {"goals_conceded_on_pitch": goalkeeping.goals_conceded}
+                    if goalkeeping.goals_conceded is not None
+                    else {}
+                ),
+            }
+        )
+
+        base_record.performance_details = PerformanceDetails(
+            shooting=existing.shooting,
+            passing=passing,
+            possession=existing.possession,
+            defending=defending,
+            discipline=discipline,
+            goalkeeping=goalkeeping,
+            distribution=distribution,
+        )
+
+        if goalkeeping.saves is not None:
+            base_record.saves = goalkeeping.saves
+        if goalkeeping.save_percentage is not None:
+            base_record.save_percentage = goalkeeping.save_percentage
+        if goalkeeping.goals_prevented is not None:
+            base_record.goals_prevented = goalkeeping.goals_prevented
+        if goalkeeping.goals_conceded is not None:
+            base_record.goals_conceded = goalkeeping.goals_conceded
+        if distribution.expected_assists is not None:
+            base_record.xa = distribution.expected_assists
+        if discipline.yellow_cards is not None:
+            base_record.yellow_cards = discipline.yellow_cards
+        if discipline.red_cards is not None:
+            base_record.red_cards = discipline.red_cards
+    else:
+        cat_buckets: dict[str, dict[str, Any]] = {
+            "shooting": {},
+            "passing": {},
+            "possession": {},
+            "defending": {},
+            "discipline": {},
+        }
+
+        parsed_any = False
+        for cat in categories:
+            if not isinstance(cat, dict):
+                continue
+            for stat in cat.get("items") or []:
+                if not isinstance(stat, dict):
+                    continue
+                loc = str(stat.get("localizedTitleId") or "").strip().lower()
+                title = str(stat.get("title") or "").strip().lower()
+                raw_val = stat.get("statValue")
+
+                mapping = _FOTMOB_STAT_MAP.get(loc) or _FOTMOB_TITLE_FALLBACK_MAP.get(title)
+                if not mapping:
+                    continue
+                bucket_name, field_name, val_type = mapping
+                parsed_val = _parse_int_value(raw_val) if val_type == "int" else _parse_float_value(raw_val)
+                if parsed_val is not None:
+                    cat_buckets[bucket_name][field_name] = parsed_val
+                    parsed_any = True
+
+        if not parsed_any:
+            return False
+
+        # Merge into existing details (preserving any earlier CDN values only where SSR didn't provide them)
+        existing = base_record.performance_details
+        shooting = ShootingDetails(**{**existing.shooting.model_dump(), **cat_buckets["shooting"]})
+        passing = PassingDetails(**{**existing.passing.model_dump(), **cat_buckets["passing"]})
+        possession = PossessionDetails(**{**existing.possession.model_dump(), **cat_buckets["possession"]})
+        defending = DefendingDetails(**{**existing.defending.model_dump(), **cat_buckets["defending"]})
+        discipline = DisciplineDetails(**{**existing.discipline.model_dump(), **cat_buckets["discipline"]})
+
+        base_record.performance_details = PerformanceDetails(
+            shooting=shooting,
+            passing=passing,
+            possession=possession,
+            defending=defending,
+            discipline=discipline,
+            goalkeeping=None,
+            distribution=None,
+        )
+
+        # Sync top-level summary fields strictly from live FotMob stats
+        if shooting.goals is not None:
+            base_record.goals = shooting.goals
+        if shooting.xg is not None:
+            base_record.xg = shooting.xg
+        if shooting.shots is not None:
+            base_record.shots = shooting.shots
+        if shooting.shots_on_target is not None:
+            base_record.shots_on_target = shooting.shots_on_target
+        if passing.assists is not None:
+            base_record.assists = passing.assists
+        if passing.xa is not None:
+            base_record.xa = passing.xa
+        if passing.chances_created is not None:
+            base_record.key_passes = passing.chances_created
+        if discipline.yellow_cards is not None:
+            base_record.yellow_cards = discipline.yellow_cards
+        if discipline.red_cards is not None:
+            base_record.red_cards = discipline.red_cards
+        if defending.goals_conceded_on_pitch is not None:
+            base_record.goals_conceded = defending.goals_conceded_on_pitch
+        if possession.fouls_won is not None:
+            base_record.fouls_suffered = possession.fouls_won
 
     # Optional recent match appearances from FotMob profile (backup if ESPN boxscores are missing)
     if not base_record.recent_appearances:
@@ -1311,6 +1525,10 @@ class FotMobCollector:
                 v = _parse_int_value(val)
                 if v is not None:
                     det.defending.clean_sheets = v
+                    if rec.position == "GK":
+                        if det.goalkeeping is None:
+                            det.goalkeeping = GoalkeepingDetails()
+                        det.goalkeeping.clean_sheets = v
             elif board_name == "yellow_card":
                 v = _parse_int_value(val)
                 if v is not None:
@@ -1329,11 +1547,18 @@ class FotMobCollector:
                 v_f = _parse_float_value(val)
                 if v_f is not None:
                     rec.save_percentage = v_f
+                    if rec.position == "GK":
+                        if det.goalkeeping is None:
+                            det.goalkeeping = GoalkeepingDetails()
+                        det.goalkeeping.save_percentage = v_f
             elif board_name == "_goals_prevented":
-                try:
-                    rec.goals_prevented = round(float(val), 2)
-                except (TypeError, ValueError):
-                    pass
+                v_sf = _parse_signed_float_value(val)
+                if v_sf is not None:
+                    rec.goals_prevented = v_sf
+                    if rec.position == "GK":
+                        if det.goalkeeping is None:
+                            det.goalkeeping = GoalkeepingDetails()
+                        det.goalkeeping.goals_prevented = v_sf
 
     def _fetch_player_detail(self, fotmob_id: int) -> dict[str, Any] | None:
         url = f"{FOTMOB_BASE_URL}/players/{fotmob_id}/player"

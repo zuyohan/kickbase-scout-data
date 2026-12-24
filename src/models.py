@@ -82,6 +82,8 @@ class CategoryScores(StrictBaseModel):
     possession: int | None = Field(default=None, ge=0, le=100)
     defending: int | None = Field(default=None, ge=0, le=100)
     discipline: int | None = Field(default=None, ge=0, le=100)
+    goalkeeping: int | None = Field(default=None, ge=0, le=100)
+    distribution: int | None = Field(default=None, ge=0, le=100)
 
 
 class CategoryWeights(StrictBaseModel):
@@ -90,6 +92,8 @@ class CategoryWeights(StrictBaseModel):
     possession: int = Field(default=0, ge=0, le=100)
     defending: int = Field(default=0, ge=0, le=100)
     discipline: int = Field(default=0, ge=0, le=100)
+    goalkeeping: int | None = Field(default=None, ge=0, le=100)
+    distribution: int | None = Field(default=None, ge=0, le=100)
 
 
 class ShootingDetails(StrictBaseModel):
@@ -173,12 +177,56 @@ class DisciplineDetails(StrictBaseModel):
     red_cards: int | None = Field(default=None, ge=0)
 
 
+class GoalkeepingDetails(StrictBaseModel):
+    saves: int | None = Field(default=None, ge=0)
+    save_percentage: float | None = Field(default=None, ge=0.0, le=100.0)
+    goals_conceded: int | None = Field(default=None, ge=0)
+    goals_prevented: float | None = Field(default=None)
+    clean_sheets: int | None = Field(default=None, ge=0)
+    penalties_saved: int | None = Field(default=None, ge=0)
+    penalties_conceded: int | None = Field(default=None, ge=0)
+    penalty_save_percentage: float | None = Field(default=None, ge=0.0, le=100.0)
+    errors_led_to_goal: int | None = Field(default=None, ge=0)
+    acted_as_sweeper: int | None = Field(default=None, ge=0)
+    high_claims: int | None = Field(default=None, ge=0)
+
+    @field_validator("save_percentage", "penalty_save_percentage")
+    @classmethod
+    def validate_gk_pcts(cls, value: float | None) -> float | None:
+        return _ensure_optional_finite(value, digits=1)
+
+    @field_validator("goals_prevented")
+    @classmethod
+    def validate_goals_prevented(cls, value: float | None) -> float | None:
+        return _ensure_optional_finite(value, digits=2)
+
+
+class DistributionDetails(StrictBaseModel):
+    successful_passes: int | None = Field(default=None, ge=0)
+    pass_accuracy_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    accurate_long_balls: int | None = Field(default=None, ge=0)
+    long_ball_accuracy_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    expected_assists: float | None = Field(default=None, ge=0.0)
+
+    @field_validator("pass_accuracy_pct", "long_ball_accuracy_pct")
+    @classmethod
+    def validate_dist_pcts(cls, value: float | None) -> float | None:
+        return _ensure_optional_finite(value, digits=1)
+
+    @field_validator("expected_assists")
+    @classmethod
+    def validate_dist_xa(cls, value: float | None) -> float | None:
+        return _ensure_optional_finite(value, digits=2)
+
+
 class PerformanceDetails(StrictBaseModel):
     shooting: ShootingDetails = Field(default_factory=ShootingDetails)
     passing: PassingDetails = Field(default_factory=PassingDetails)
     possession: PossessionDetails = Field(default_factory=PossessionDetails)
     defending: DefendingDetails = Field(default_factory=DefendingDetails)
     discipline: DisciplineDetails = Field(default_factory=DisciplineDetails)
+    goalkeeping: GoalkeepingDetails | None = Field(default=None)
+    distribution: DistributionDetails | None = Field(default=None)
 
 
 class Performance(StrictBaseModel):

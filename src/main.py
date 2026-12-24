@@ -40,6 +40,8 @@ from src.config import (
 from src.models import (
     DefendingDetails,
     DisciplineDetails,
+    DistributionDetails,
+    GoalkeepingDetails,
     Meta,
     PassingDetails,
     PerformanceDetails,
@@ -49,7 +51,7 @@ from src.models import (
     ShootingDetails,
 )
 from src.processors.press_analyzer import PressAnalyzer
-from src.processors.scoring_engine import CATEGORY_NAMES, ScoringEngine
+from src.processors.scoring_engine import CATEGORY_NAMES, GK_CATEGORY_NAMES, ScoringEngine
 from src.processors.team_briefings import build_teams_briefings
 from src.utils.matching import fuzzy_match_player, player_match_key
 
@@ -80,7 +82,16 @@ def _load_previous_dataset(path: Path) -> PlayersDataset | None:
 
 
 def _has_rich_fotmob_details(details: PerformanceDetails) -> bool:
-    """Return True if at least 2 of the 5 active categories contain live non-null fields."""
+    """Return True if at least 2 active outfield or GK categories contain live non-null fields."""
+    if details.goalkeeping is not None or details.distribution is not None:
+        gk_non_empty = 0
+        for cat in GK_CATEGORY_NAMES:
+            bucket = getattr(details, cat)
+            if bucket is not None and any(v is not None for v in bucket.model_dump().values()):
+                gk_non_empty += 1
+        if gk_non_empty >= 2:
+            return True
+
     non_empty = 0
     for cat in CATEGORY_NAMES:
         bucket = getattr(details, cat)
@@ -104,12 +115,25 @@ def _merge_non_null_details(primary: PerformanceDetails, fallback: PerformanceDe
                 used_fallback = True
         return cls(**merged)
 
+    def _merge_optional(cls, p_obj, f_obj):  # type: ignore[no-untyped-def]
+        nonlocal used_fallback
+        if p_obj is None and f_obj is None:
+            return None
+        if p_obj is None and f_obj is not None:
+            used_fallback = True
+            return f_obj
+        if p_obj is not None and f_obj is None:
+            return p_obj
+        return _merge_model(cls, p_obj, f_obj)
+
     merged_details = PerformanceDetails(
         shooting=_merge_model(ShootingDetails, primary.shooting, fallback.shooting),
         passing=_merge_model(PassingDetails, primary.passing, fallback.passing),
         possession=_merge_model(PossessionDetails, primary.possession, fallback.possession),
         defending=_merge_model(DefendingDetails, primary.defending, fallback.defending),
         discipline=_merge_model(DisciplineDetails, primary.discipline, fallback.discipline),
+        goalkeeping=_merge_optional(GoalkeepingDetails, primary.goalkeeping, fallback.goalkeeping),
+        distribution=_merge_optional(DistributionDetails, primary.distribution, fallback.distribution),
     )
     return merged_details, used_fallback
 
@@ -426,22 +450,78 @@ def _print_diagnostic_summary(
     )
 
     print("\n  Kategorie-Abdeckung (nicht-null Live-Werte):")
+    active_outfield = [p for p in active if p["position"] != "GK"]
+    active_gks = [p for p in active if p["position"] == "GK"]
     for cat in CATEGORY_NAMES:
-        with_cat_all = sum(1 for p in players if p["performance"]["category_scores"][cat] is not None)
-        with_cat_active = sum(1 for p in active if p["performance"]["category_scores"][cat] is not None)
+        with_cat_all = sum(1 for p in players if p["performance"]["category_scores"].get(cat) is not None)
+        with_cat_active = sum(1 for p in active if p["performance"]["category_scores"].get(cat) is not None)
         pct_all = (with_cat_all / total * 100.0) if total else 0.0
         pct_active = (with_cat_active / active_count * 100.0) if active_count else 0.0
         print(
-            f"    - {cat:<11}: {with_cat_active:>3}/{active_count} aktive Spieler ({pct_active:5.1f} %) "
+            f"    - {cat:<12}: {with_cat_active:>3}/{active_count} aktive Spieler ({pct_active:5.1f} %) "
             f"| {with_cat_all:>3}/{total} gesamt ({pct_all:5.1f} %)"
         )
+    if active_gks:
+        for gk_cat in ("goalkeeping", "distribution"):
+            with_gk = sum(1 for p in active_gks if p["performance"]["category_scores"].get(gk_cat) is not None)
+            pct_gk = (with_gk / len(active_gks) * 100.0) if active_gks else 0.0
+            print(
+                f"    - {gk_cat:<12}: {with_gk:>3}/{len(active_gks)} aktive Torhüter ({pct_gk:5.1f} %)"
+            )
 
-    # 2 real live players directly from saved public/players_data.json as proof
+    # Dedicated Bundesliga Starting Goalkeepers Table (live FotMob GK verification)
+    starter_gks = sorted(
+        [p for p in active_gks if p["performance"]["minutes_played_season"] >= 180],
+        key=lambda p: (
+            -p["performance"]["index_score"],
+            -p["performance"]["minutes_played_season"],
+            p["name"],
+        ),
+    )
+    if not starter_gks:
+        starter_gks = sorted(
+            active_gks,
+            key=lambda p: (-p["performance"]["index_score"], -p["performance"]["minutes_played_season"], p["name"]),
+        )
+    if starter_gks:
+        print(f"\n  Aktive Bundesliga-Stammtorhüter ({len(starter_gks)} TW mit ≥ 180 Min., gesamt {len(active_gks)} aktive TW):")
+        print(
+            f"    {'Torhüter':<22} {'Club':<4} {'Min':>4} {'Idx':>3} "
+            f"{'GK/Dis/Str':>10} {'Sav':>3} {'Sav%':>5} {'GP':>6} {'CS':>2} {'Err':>3} {'Upside':<22}"
+        )
+        print("    " + "-" * 94)
+        for gp in starter_gks:
+            pf = gp["performance"]
+            cs = pf["category_scores"]
+            gkd = (pf.get("details") or {}).get("goalkeeping") or {}
+            gk_s = "-" if cs.get("goalkeeping") is None else str(cs["goalkeeping"])
+            di_s = "-" if cs.get("distribution") is None else str(cs["distribution"])
+            st_s = "-" if cs.get("discipline") is None else str(cs["discipline"])
+            cat_triple = f"{gk_s}/{di_s}/{st_s}"
+            sav_s = "-" if gkd.get("saves") is None else str(gkd["saves"])
+            savp_s = "-" if gkd.get("save_percentage") is None else f"{gkd['save_percentage']:.1f}"
+            gp_v = gkd.get("goals_prevented")
+            gp_s = "-" if gp_v is None else f"{gp_v:+.2f}"
+            cs_s = "-" if gkd.get("clean_sheets") is None else str(gkd["clean_sheets"])
+            err_s = "-" if gkd.get("errors_led_to_goal") is None else str(gkd["errors_led_to_goal"])
+            ub = pf.get("upside_bonus") or 0
+            ulbl = pf.get("upside_bonus_label") or ""
+            up_s = f"+{ub} {ulbl}".strip() if ub > 0 else "0"
+            print(
+                f"    {gp['name']:<22} {gp['team_short']:<4} {pf['minutes_played_season']:>4} {pf['index_score']:>3} "
+                f"{cat_triple:>10} {sav_s:>3} {savp_s:>5} {gp_s:>6} {cs_s:>2} {err_s:>3} {up_s:<22}"
+            )
+
+    # 2 real live outfield players directly from saved public/players_data.json as proof
     sample_players = [
-        p for p in players if p["performance"]["data_source"] == "fotmob" and p["performance"]["minutes_played_season"] >= 450
+        p
+        for p in players
+        if p["position"] != "GK"
+        and p["performance"]["data_source"] == "fotmob"
+        and p["performance"]["minutes_played_season"] >= 450
     ][:2]
     if len(sample_players) < 2:
-        sample_players = players[:2]
+        sample_players = [p for p in players if p["position"] != "GK"][:2] or players[:2]
 
     print("\n  Live-Beweis — 2 reale Spieler direkt aus public/players_data.json:")
     for idx, sp in enumerate(sample_players, start=1):

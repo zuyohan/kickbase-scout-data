@@ -19,6 +19,8 @@ from src.models import (
     CategoryWeights,
     DefendingDetails,
     DisciplineDetails,
+    DistributionDetails,
+    GoalkeepingDetails,
     InjuredCompetitor,
     PassingDetails,
     PerformanceDetails,
@@ -36,6 +38,8 @@ from src.models import (
 from src.processors.scoring_engine import (
     ScoringEngine,
     combine_category_scores,
+    compute_gk_category_scores,
+    compute_gk_luck_status,
     compute_luck_status,
     compute_upside_bonus,
     compute_verdict,
@@ -119,7 +123,9 @@ def test_position_specific_weights_and_null_redistribution() -> None:
         defending=5,
         discipline=8,
     )
-    assert sum(fwd_weights.model_dump().values()) == 100
+    assert sum(v for v in fwd_weights.model_dump().values() if v is not None) == 100
+    assert fwd_weights.goalkeeping is None
+    assert fwd_weights.distribution is None
 
     # Same scores weighted as DEF (defending 45%, passing 25%, possession 15%, discipline 10%, shooting 5%):
     # 21*0.45 + 33*0.25 + 32*0.15 + 82*0.10 + 90*0.05 = 9.45 + 8.25 + 4.80 + 8.20 + 4.50 = 35.2 -> 35
@@ -159,20 +165,37 @@ def test_position_specific_weights_and_null_redistribution() -> None:
     no_def_idx, no_def_weights = compute_weighted_category_index(fwd_no_def, "FWD")
     assert no_def_idx == 64
     assert no_def_weights.defending == 0
-    assert sum(no_def_weights.model_dump().values()) == 100
+    assert sum(v for v in no_def_weights.model_dump().values() if v is not None) == 100
     assert no_def_weights.shooting == 47
 
-    # 3. GK: defending 65%, passing 25%, discipline 10% (ignores shooting & possession = 0%)
-    # With discipline=None -> active sum 0.90 -> (80*0.65 + 60*0.25) / 0.90 = 67 / 0.90 = 74.44 -> 74
-    gk_partial = CategoryScores(shooting=10, passing=60, possession=10, defending=80, discipline=None)
+    # 3. GK: dedicated 3-category weights (goalkeeping 70%, distribution 20%, discipline 10%)
+    gk_full = CategoryScores(goalkeeping=80, distribution=60, discipline=90)
+    # 80*0.70 + 60*0.20 + 90*0.10 = 56 + 12 + 9 = 77
+    gk_full_idx, gk_full_weights = compute_weighted_category_index(gk_full, "GK")
+    assert gk_full_idx == 77
+    assert gk_full_weights == CategoryWeights(
+        shooting=0,
+        passing=0,
+        possession=0,
+        defending=0,
+        discipline=10,
+        goalkeeping=70,
+        distribution=20,
+    )
+    assert sum(v for v in gk_full_weights.model_dump().values() if v is not None) == 100
+
+    # GK with discipline=None -> active sum 0.90 -> (80*0.70 + 60*0.20) / 0.90 = 68 / 0.90 = 75.56 -> 76
+    gk_partial = CategoryScores(goalkeeping=80, distribution=60, discipline=None)
     gk_idx, gk_weights = compute_weighted_category_index(gk_partial, "GK")
-    assert gk_idx == 74
+    assert gk_idx == 76
     assert gk_weights == CategoryWeights(
         shooting=0,
-        passing=28,
+        passing=0,
         possession=0,
-        defending=72,
+        defending=0,
         discipline=0,
+        goalkeeping=78,
+        distribution=22,
     )
 
     # 4. All categories None -> index 0 and all weights 0
@@ -251,7 +274,7 @@ def test_asymmetric_upside_bonus_rewards_offensive_def_without_penalizing_classi
     assert fwd_label == "Vorbereiter-Bonus"
 
     _, gk_bonus, gk_label = compute_upside_bonus(
-        category_scores=CategoryScores(shooting=None, passing=95, possession=None, defending=85, discipline=90),
+        category_scores=CategoryScores(goalkeeping=85, distribution=95, discipline=90),
         position="GK",
         minutes_played_season=1080,
     )
@@ -376,10 +399,16 @@ def test_cohort_scoring_and_low_minute_damping() -> None:
 
     assert by_name["Star Stürmer"].performance.index_score > by_name["Solider Stürmer"].performance.index_score
     assert by_name["Solider Stürmer"].performance.index_score > by_name["Schwacher Stürmer"].performance.index_score
-    # Physical removed completely & FW weights sum to 100
+    # Physical removed completely & FW weights sum to 100; GK fields stay None for outfield players
     assert not hasattr(by_name["Star Stürmer"].performance.category_scores, "physical")
-    assert sum(by_name["Star Stürmer"].performance.category_weights.model_dump().values()) == 100
+    assert sum(v for v in by_name["Star Stürmer"].performance.category_weights.model_dump().values() if v is not None) == 100
     assert by_name["Star Stürmer"].performance.category_weights.shooting == 45
+    assert by_name["Star Stürmer"].performance.category_weights.goalkeeping is None
+    assert by_name["Star Stürmer"].performance.category_weights.distribution is None
+    assert by_name["Star Stürmer"].performance.category_scores.goalkeeping is None
+    assert by_name["Star Stürmer"].performance.category_scores.distribution is None
+    assert by_name["Star Stürmer"].performance.details.goalkeeping is None
+    assert by_name["Star Stürmer"].performance.details.distribution is None
     # < 180 min cameo must not outscore full-season star
     assert by_name["Joker Stürmer"].performance.index_score < by_name["Star Stürmer"].performance.index_score
     # 0-minute player -> index 0 and all category_scores None
@@ -499,3 +528,258 @@ def test_rest_bonus_and_warning_press_affect_buy_score() -> None:
     assert rec.recommendation.verdict == "BUY"
     assert rec.recommendation.buy_score >= 72
     assert rec.performance.data_source == "fotmob"
+    # Outfield player remains strictly free of GK blocks
+    assert rec.performance.details.goalkeeping is None
+    assert rec.performance.details.distribution is None
+    assert rec.performance.category_scores.goalkeeping is None
+    assert rec.performance.category_scores.distribution is None
+    assert rec.performance.category_weights.goalkeeping is None
+    assert rec.performance.category_weights.distribution is None
+
+
+def test_fotmob_gk_parser_extracts_all_18_live_fields_including_negative_goals_prevented() -> None:
+    sample_gk_page = {
+        "mainLeague": {"leagueId": 54, "leagueName": "Bundesliga", "season": "2026/2027"},
+        "positionDescription": {"primaryPosition": {"label": "Keeper"}},
+        "firstSeasonStats": {
+            "topStatCard": {
+                "items": [
+                    {"localizedTitleId": "goals_conceded", "statValue": "20"},
+                    {"localizedTitleId": "clean_sheet_title", "statValue": "4"},
+                    {"localizedTitleId": "rating", "statValue": "6.72"},
+                    {"localizedTitleId": "matches_uppercase", "statValue": "14"},
+                    {"localizedTitleId": "player_started_matches", "statValue": "14"},
+                    {"localizedTitleId": "saved_penalties", "statValue": "1/3"},
+                ]
+            },
+            "statsSection": {
+                "items": [
+                    {
+                        "title": "Goalkeeping",
+                        "localizedTitleId": "goalkeeping",
+                        "items": [
+                            {"localizedTitleId": "saves", "statValue": "44"},
+                            {"localizedTitleId": "save_percentage", "statValue": "68.8"},
+                            {"localizedTitleId": "goals_conceded", "statValue": "20"},
+                            {"localizedTitleId": "goals_prevented", "statValue": "-2.15"},
+                            {"localizedTitleId": "clean_sheet_team_title", "statValue": "4"},
+                            {"localizedTitleId": "penalty_saves", "statValue": "1"},
+                            {"localizedTitleId": "penalty_goals_conceded", "statValue": "2"},
+                            {"localizedTitleId": "penalty_save_percent", "statValue": "33.3"},
+                            {"localizedTitleId": "error_led_to_goal", "statValue": "2"},
+                            {"localizedTitleId": "keeper_sweeper", "statValue": "11"},
+                            {"localizedTitleId": "keeper_high_claim", "statValue": "14"},
+                        ],
+                    },
+                    {
+                        "title": "Distribution",
+                        "localizedTitleId": "distribution",
+                        "items": [
+                            {"localizedTitleId": "successful_passes", "statValue": "398"},
+                            {"localizedTitleId": "successful_passes_accuracy", "statValue": "84.2"},
+                            {"localizedTitleId": "long_balls_accurate", "statValue": "86"},
+                            {"localizedTitleId": "long_ball_succeeeded_accuracy", "statValue": "51.5"},
+                            {"localizedTitleId": "expected_assists", "statValue": "0.14"},
+                        ],
+                    },
+                    {
+                        "title": "Discipline",
+                        "localizedTitleId": "discipline",
+                        "items": [
+                            {"localizedTitleId": "yellow_cards", "statValue": "1"},
+                            {"localizedTitleId": "red_cards", "statValue": "0"},
+                        ],
+                    },
+                ]
+            },
+        },
+    }
+
+    gk_rec = RawPlayerStats(
+        name="Mark Flekken",
+        team="Bayer 04 Leverkusen",
+        team_short="B04",
+        position="GK",
+        minutes=1260,
+    )
+    ok = parse_fotmob_player_page_data(sample_gk_page, gk_rec)
+    assert ok is True
+    assert gk_rec.games == 14
+    assert gk_rec.starts == 14
+    assert gk_rec.performance_details.goalkeeping is not None
+    assert gk_rec.performance_details.distribution is not None
+
+    gkd = gk_rec.performance_details.goalkeeping
+    assert gkd.saves == 44
+    assert gkd.save_percentage == 68.8
+    assert gkd.goals_conceded == 20
+    assert gkd.goals_prevented == -2.15  # Negative signed float preserved!
+    assert gkd.clean_sheets == 4
+    assert gkd.penalties_saved == 1
+    assert gkd.penalties_conceded == 2
+    assert gkd.penalty_save_percentage == 33.3
+    assert gkd.errors_led_to_goal == 2
+    assert gkd.acted_as_sweeper == 11
+    assert gkd.high_claims == 14
+
+    dist = gk_rec.performance_details.distribution
+    assert dist.successful_passes == 398
+    assert dist.pass_accuracy_pct == 84.2
+    assert dist.accurate_long_balls == 86
+    assert dist.long_ball_accuracy_pct == 51.5
+    assert dist.expected_assists == 0.14
+
+    assert gk_rec.performance_details.discipline.yellow_cards == 1
+    assert gk_rec.performance_details.discipline.red_cards == 0
+
+
+def test_gk_error_deduction_positive_penalty_bonus_and_luck_status() -> None:
+    def _make_gk(
+        *,
+        name: str,
+        errors_led_to_goal: int = 0,
+        penalties_saved: int | None = 0,
+        penalties_conceded: int | None = 0,
+        goals_prevented: float = 0.5,
+        yellow_cards: int = 0,
+        red_cards: int = 0,
+        pass_acc: float = 78.0,
+    ) -> RawPlayerStats:
+        return RawPlayerStats(
+            name=name,
+            team="Bayer 04 Leverkusen",
+            team_short="B04",
+            position="GK",
+            games=14,
+            starts=14,
+            minutes=1260,
+            saves=46,
+            save_percentage=76.0,
+            goals_prevented=goals_prevented,
+            yellow_cards=yellow_cards,
+            red_cards=red_cards,
+            performance_source="fotmob",
+            performance_details=PerformanceDetails(
+                goalkeeping=GoalkeepingDetails(
+                    saves=46,
+                    save_percentage=76.0,
+                    goals_conceded=14,
+                    goals_prevented=goals_prevented,
+                    clean_sheets=5,
+                    penalties_saved=penalties_saved,
+                    penalties_conceded=penalties_conceded,
+                    penalty_save_percentage=(100.0 if penalties_saved else None),
+                    errors_led_to_goal=errors_led_to_goal,
+                    acted_as_sweeper=10,
+                    high_claims=12,
+                ),
+                distribution=DistributionDetails(
+                    successful_passes=380,
+                    pass_accuracy_pct=pass_acc,
+                    accurate_long_balls=75,
+                    long_ball_accuracy_pct=50.0,
+                    expected_assists=0.05,
+                ),
+                discipline=DisciplineDetails(yellow_cards=yellow_cards, red_cards=red_cards),
+            ),
+        )
+
+    # 1. `errors_led_to_goal` deducts exactly -8 pts per error directly off `goalkeeping` score (min 0)
+    clean_gk = _make_gk(name="Clean Keeper", errors_led_to_goal=0)
+    err2_gk = _make_gk(name="Error Keeper", errors_led_to_goal=2)
+    err20_gk = _make_gk(name="Disaster Keeper", errors_led_to_goal=20)
+
+    sc_clean = compute_gk_category_scores(clean_gk)
+    sc_err2 = compute_gk_category_scores(err2_gk)
+    sc_err20 = compute_gk_category_scores(err20_gk)
+
+    assert sc_clean.goalkeeping is not None
+    assert sc_err2.goalkeeping is not None
+    assert sc_clean.goalkeeping - sc_err2.goalkeeping == 16  # 2 * 8 pts deduction
+    assert sc_err20.goalkeeping == 0  # Clamped at 0
+    assert sc_clean.distribution == sc_err2.distribution
+    assert sc_clean.discipline == 100
+    assert sc_clean.shooting is None and sc_clean.defending is None
+
+    # Discipline formula: 100 - 15*yellow - 40*red
+    carded_gk = _make_gk(name="Carded Keeper", yellow_cards=2, red_cards=1)
+    assert compute_gk_category_scores(carded_gk).discipline == 30
+
+    # 2. Strictly positive `penalties_saved` bonus: +3 per saved penalty (max +6); 0 faced/saved = 0 (never negative)
+    _, zero_pen_bonus, zero_pen_label = compute_upside_bonus(
+        category_scores=CategoryScores(goalkeeping=72, distribution=68, discipline=100),
+        position="GK",
+        minutes_played_season=1260,
+        penalties_saved=0,
+        goals_prevented=0.0,
+    )
+    assert zero_pen_bonus == 0
+    assert zero_pen_label is None
+
+    _, one_pen_bonus, one_pen_label = compute_upside_bonus(
+        category_scores=CategoryScores(goalkeeping=72, distribution=68, discipline=100),
+        position="GK",
+        minutes_played_season=1260,
+        penalties_saved=1,
+        goals_prevented=0.0,
+    )
+    assert one_pen_bonus == 3
+    assert one_pen_label == "Elfmeter-Killer"
+
+    _, three_pen_bonus, three_pen_label = compute_upside_bonus(
+        category_scores=CategoryScores(goalkeeping=72, distribution=68, discipline=100),
+        position="GK",
+        minutes_played_season=1260,
+        penalties_saved=3,
+        goals_prevented=0.0,
+    )
+    assert three_pen_bonus == 6  # Capped at +6 for penalties alone
+    assert three_pen_label == "Elfmeter-Killer"
+
+    # Combined max GK upside bonus cap = +10
+    _, max_gk_bonus, _ = compute_upside_bonus(
+        category_scores=CategoryScores(goalkeeping=90, distribution=100, discipline=100),
+        position="GK",
+        minutes_played_season=1260,
+        penalties_saved=3,
+        goals_prevented=5.5,
+    )
+    assert max_gk_bonus == 10
+
+    # 3. GK `luck_status` derives from `goals_prevented`
+    assert compute_gk_luck_status(2.4) == "OVERPERFORMING"
+    assert compute_gk_luck_status(1.5) == "OVERPERFORMING"
+    assert compute_gk_luck_status(0.4) == "FAIR"
+    assert compute_gk_luck_status(-1.49) == "FAIR"
+    assert compute_gk_luck_status(-1.5) == "UNDERPERFORMING"
+    assert compute_gk_luck_status(-3.2) == "UNDERPERFORMING"
+    assert compute_gk_luck_status(None) == "FAIR"
+
+    # End-to-end ScoringEngine verification for GK with saved penalties vs. 0 penalties
+    engine = ScoringEngine()
+    schedule = _make_base_schedule()
+    ctx = ContextBundle(overrides=ManualOverrides())
+    ref_date = date(2026, 12, 22)
+
+    pen_killer_rec = engine.score_single_player(
+        _make_gk(name="Penalty Killer", penalties_saved=2, penalties_conceded=1, goals_prevented=2.6, pass_acc=72.0),
+        schedule,
+        ctx,
+        [],
+        ref_date,
+    )
+    no_pen_rec = engine.score_single_player(
+        _make_gk(name="No Penalty GK", penalties_saved=0, penalties_conceded=0, goals_prevented=0.0, pass_acc=72.0),
+        schedule,
+        ctx,
+        [],
+        ref_date,
+    )
+    assert pen_killer_rec.performance.category_weights.goalkeeping == 70
+    assert pen_killer_rec.performance.category_weights.distribution == 20
+    assert pen_killer_rec.performance.category_weights.discipline == 10
+    assert pen_killer_rec.performance.upside_bonus >= 6
+    assert pen_killer_rec.performance.upside_bonus_label == "Elfmeter-Killer"
+    assert pen_killer_rec.performance.luck_status == "OVERPERFORMING"
+    assert no_pen_rec.performance.upside_bonus >= 0  # Never negative!
+    assert pen_killer_rec.performance.index_score > no_pen_rec.performance.index_score

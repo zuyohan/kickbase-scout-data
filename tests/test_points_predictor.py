@@ -10,6 +10,8 @@ from src.models import (
     CategoryWeights,
     DefendingDetails,
     DisciplineDetails,
+    DistributionDetails,
+    GoalkeepingDetails,
     PassingDetails,
     Performance,
     PerformanceDetails,
@@ -353,6 +355,26 @@ def test_doubtful_fitness_bayesian_small_sample_and_joker_roles() -> None:
 
 def test_goalkeeper_clean_sheet_and_scoring_engine_integration() -> None:
     gk_details = PerformanceDetails(
+        goalkeeping=GoalkeepingDetails(
+            saves=45,
+            save_percentage=76.5,
+            goals_conceded=12,
+            goals_prevented=2.8,
+            clean_sheets=6,
+            penalties_saved=1,
+            penalties_conceded=1,
+            penalty_save_percentage=50.0,
+            errors_led_to_goal=0,
+            acted_as_sweeper=14,
+            high_claims=15,
+        ),
+        distribution=DistributionDetails(
+            successful_passes=390,
+            pass_accuracy_pct=82.0,
+            accurate_long_balls=78,
+            long_ball_accuracy_pct=56.0,
+            expected_assists=0.08,
+        ),
         passing=PassingDetails(
             successful_passes=390,
             successful_passes_pct=82.0,
@@ -395,7 +417,10 @@ def test_goalkeeper_clean_sheet_and_scoring_engine_integration() -> None:
 
     assert record.performance.category_weights.shooting == 0
     assert record.performance.category_weights.possession == 0
-    assert sum(record.performance.category_weights.model_dump().values()) == 100
+    assert record.performance.category_weights.goalkeeping == 70
+    assert record.performance.category_weights.distribution == 20
+    assert record.performance.category_weights.discipline == 10
+    assert sum(v for v in record.performance.category_weights.model_dump().values() if v is not None) == 100
 
     assert record.prediction is not None
     assert record.prediction.next_matchday == 15
@@ -403,6 +428,40 @@ def test_goalkeeper_clean_sheet_and_scoring_engine_integration() -> None:
     assert record.prediction.is_home is True
     assert record.prediction.opponent_difficulty == 1
     assert record.prediction.expected_minutes >= 75
-    assert 70 <= record.prediction.expected_points <= 155
+    assert 70 <= record.prediction.expected_points <= 165
     assert record.prediction.range_low <= record.prediction.expected_points <= record.prediction.range_high
     assert 3 <= len(record.prediction.factors) <= 5
+
+    # Verify new GK metrics (`errors_led_to_goal`, `high_claims`, `acted_as_sweeper`) directly affect raw_points
+    error_prone_details = gk_details.model_copy(
+        update={
+            "goalkeeping": gk_details.goalkeeping.model_copy(
+                update={"errors_led_to_goal": 4, "high_claims": 1, "acted_as_sweeper": 1}
+            )
+        }
+    )
+    error_prone_raw = RawPlayerStats(
+        name="Error Keeper",
+        team="Bayer 04 Leverkusen",
+        team_short="B04",
+        position="GK",
+        games=14,
+        starts=14,
+        minutes=1260,
+        saves=45,
+        save_percentage=76.5,
+        goals_prevented=2.8,
+        yellow_cards=1,
+        performance_source="fotmob",
+        performance_details=error_prone_details,
+    )
+    error_record = engine.score_single_player(
+        raw=error_prone_raw,
+        schedule=schedule,
+        context=ContextBundle(overrides=ManualOverrides()),
+        press_items=[],
+        ref_date=date(2026, 12, 22),
+    )
+    assert error_record.prediction is not None
+    assert record.prediction.breakdown.raw_points > error_record.prediction.breakdown.raw_points + 8.0
+    assert record.prediction.expected_points > error_record.prediction.expected_points + 8

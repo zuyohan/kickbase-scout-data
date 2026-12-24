@@ -55,6 +55,12 @@ CATEGORY_NAMES: tuple[str, ...] = (
     "discipline",
 )
 
+GK_CATEGORY_NAMES: tuple[str, ...] = (
+    "goalkeeping",
+    "distribution",
+    "discipline",
+)
+
 # Metric specification: (extractor(raw, mins_90) -> float | None, weight, higher_is_better, ref_high_for_single_player)
 MetricSpec = tuple[Callable[[RawPlayerStats, float], float | None], float, bool, float]
 
@@ -195,13 +201,55 @@ def _compute_weighted_category_index_exact(
     position: Position,
 ) -> tuple[float, CategoryWeights]:
     """
-    Internal float-precision weighted combination across the 5 active categories (`shooting`, `passing`,
-    `possession`, `defending`, `discipline`).
+    Internal float-precision weighted combination:
+    - Outfield (`DEF`, `MID`, `FWD`): 5 active categories (`shooting`, `passing`, `possession`,
+      `defending`, `discipline`). `goalkeeping` and `distribution` remain `None`.
+    - Goalkeeper (`GK`): 3 dedicated GK categories (`goalkeeping` 70%, `distribution` 20%,
+      `discipline` 10%). Outfield weights remain `0`.
     """
     base_weights = POSITION_CATEGORY_WEIGHTS[position]
     score_map = category_scores.model_dump()
 
-    active: dict[str, tuple[float, float]] = {}
+    if position == "GK":
+        active: dict[str, tuple[float, float]] = {}
+        for cat_name in GK_CATEGORY_NAMES:
+            base_w = float(base_weights.get(cat_name, 0.0))
+            val = score_map.get(cat_name)
+            if base_w > 0.0 and val is not None:
+                active[cat_name] = (float(val), base_w)
+
+        if not active:
+            return 0.0, CategoryWeights(goalkeeping=0, distribution=0, discipline=0)
+
+        total_base_weight = sum(w for _, w in active.values())
+        weighted_sum = sum(score * (w / total_base_weight) for score, w in active.values())
+
+        exact_pcts = {cat: (w / total_base_weight) * 100.0 for cat, (_, w) in active.items()}
+        gk_int_weights: dict[str, int] = {cat: 0 for cat in GK_CATEGORY_NAMES}
+        for cat, pct in exact_pcts.items():
+            gk_int_weights[cat] = int(math.floor(pct + 1e-12))
+
+        remainder = 100 - sum(gk_int_weights.values())
+        if remainder > 0:
+            ranked = sorted(
+                exact_pcts.keys(),
+                key=lambda c: (exact_pcts[c] - gk_int_weights[c], active[c][1]),
+                reverse=True,
+            )
+            for cat in ranked[:remainder]:
+                gk_int_weights[cat] += 1
+
+        return _clamp(weighted_sum, 0.0, 100.0), CategoryWeights(
+            shooting=0,
+            passing=0,
+            possession=0,
+            defending=0,
+            discipline=gk_int_weights["discipline"],
+            goalkeeping=gk_int_weights["goalkeeping"],
+            distribution=gk_int_weights["distribution"],
+        )
+
+    active = {}
     for cat_name in CATEGORY_NAMES:
         base_w = float(base_weights.get(cat_name, 0.0))
         val = score_map.get(cat_name)
@@ -233,6 +281,177 @@ def _compute_weighted_category_index_exact(
     return _clamp(weighted_sum, 0.0, 100.0), CategoryWeights(**int_weights)
 
 
+def compute_gk_category_scores(raw: RawPlayerStats) -> CategoryScores:
+    """
+    Compute dedicated 3-category goalkeeper scores (`goalkeeping`, `distribution`, `discipline`)
+    from live FotMob goalkeeper metrics with <270 min sample damping and direct error penalty.
+    Outfield category scores (`shooting`, `passing`, `possession`, `defending`) stay `None`.
+    """
+    minutes = max(0, raw.minutes)
+    matches = max(0, raw.games)
+    if minutes <= 0 or matches <= 0:
+        return CategoryScores()
+
+    details = raw.performance_details
+    gk = details.goalkeeping
+    dist = details.distribution
+    disc = details.discipline
+
+    mins_90 = max(minutes, 90) / 90.0
+    sample_damp = 1.0 if minutes >= 270 else _clamp(0.45 + 0.55 * (minutes / 270.0), 0.45, 1.0)
+
+    # Resolve live GK values (prefer dedicated GoalkeepingDetails, fall back to top-level/legacy fields only if present)
+    saves = gk.saves if (gk and gk.saves is not None) else (raw.saves if raw.saves > 0 else None)
+    save_pct = gk.save_percentage if (gk and gk.save_percentage is not None) else raw.save_percentage
+    goals_conceded = (
+        gk.goals_conceded
+        if (gk and gk.goals_conceded is not None)
+        else details.defending.goals_conceded_on_pitch
+    )
+    goals_prevented = (
+        gk.goals_prevented
+        if (gk and gk.goals_prevented is not None)
+        else raw.goals_prevented
+    )
+    clean_sheets = (
+        gk.clean_sheets
+        if (gk and gk.clean_sheets is not None)
+        else details.defending.clean_sheets
+    )
+    errors_led_to_goal = gk.errors_led_to_goal if (gk and gk.errors_led_to_goal is not None) else None
+    acted_as_sweeper = gk.acted_as_sweeper if (gk and gk.acted_as_sweeper is not None) else None
+    high_claims = gk.high_claims if (gk and gk.high_claims is not None) else None
+
+    # 1. `goalkeeping` (base weight 70%):
+    #    - goals_prevented / 90' (35%): 0.0 ≈ 60, +0.25/90' ≈ 95, -0.25/90' ≈ 25
+    #    - save_percentage (25%): 55% ≈ 25, 70% ≈ 65, 82%+ ≈ 100
+    #    - saves / 90' (15%): 1.5/90' ≈ 40, 3.5+/90' ≈ 95
+    #    - clean sheets rate & goals conceded / 90' (15%)
+    #    - box activity (high_claims + acted_as_sweeper / 90', 10%)
+    #    - direct error malus: -8 pts per `errors_led_to_goal` (clamped >= 0)
+    gk_parts: list[tuple[float, float]] = []
+
+    if goals_prevented is not None and math.isfinite(goals_prevented):
+        gp_p90 = goals_prevented / mins_90
+        gp_score = _clamp(60.0 + gp_p90 * 140.0, 5.0, 100.0)
+        gk_parts.append((gp_score, 0.35))
+
+    if save_pct is not None and math.isfinite(save_pct):
+        if save_pct <= 70.0:
+            sp_score = _clamp(25.0 + ((save_pct - 55.0) / 15.0) * 40.0, 5.0, 65.0)
+        else:
+            sp_score = _clamp(65.0 + ((save_pct - 70.0) / 12.0) * 35.0, 65.0, 100.0)
+        gk_parts.append((sp_score, 0.25))
+
+    if saves is not None:
+        saves_p90 = saves / mins_90
+        saves_score = _clamp(40.0 + ((saves_p90 - 1.5) / 2.0) * 55.0, 10.0, 100.0)
+        gk_parts.append((saves_score, 0.15))
+
+    cs_gc_vals: list[float] = []
+    if clean_sheets is not None:
+        cs_rate = clean_sheets / mins_90
+        cs_gc_vals.append(_clamp(20.0 + cs_rate * 160.0, 10.0, 100.0))
+    if goals_conceded is not None:
+        gc_p90 = goals_conceded / mins_90
+        cs_gc_vals.append(_clamp(115.0 - gc_p90 * 40.0, 10.0, 100.0))
+    if cs_gc_vals:
+        gk_parts.append((sum(cs_gc_vals) / len(cs_gc_vals), 0.15))
+
+    if high_claims is not None or acted_as_sweeper is not None:
+        box_act_p90 = ((high_claims or 0) + (acted_as_sweeper or 0)) / mins_90
+        box_score = _clamp(30.0 + box_act_p90 * 32.0, 20.0, 100.0)
+        gk_parts.append((box_score, 0.10))
+
+    goalkeeping_score: int | None = None
+    if gk_parts:
+        w_sum = sum(w for _, w in gk_parts)
+        gk_weighted = sum(s * w for s, w in gk_parts) / w_sum
+        gk_damped = 50.0 + (gk_weighted - 50.0) * sample_damp
+        if errors_led_to_goal is not None and errors_led_to_goal > 0:
+            gk_damped = max(0.0, gk_damped - 8.0 * float(errors_led_to_goal))
+        goalkeeping_score = _clamp_int(gk_damped, 0, 100)
+
+    # 2. `distribution` (base weight 20%):
+    #    - pass_accuracy_pct (35%) + successful_passes / 90' (20%)
+    #    - long_ball_accuracy_pct (25%) + accurate_long_balls / 90' (15%)
+    #    - expected_assists xA (5%, small positive boost when xA > 0)
+    succ_passes = (
+        dist.successful_passes
+        if (dist and dist.successful_passes is not None)
+        else details.passing.successful_passes
+    )
+    pass_acc = (
+        dist.pass_accuracy_pct
+        if (dist and dist.pass_accuracy_pct is not None)
+        else details.passing.successful_passes_pct
+    )
+    acc_long = (
+        dist.accurate_long_balls
+        if (dist and dist.accurate_long_balls is not None)
+        else details.passing.accurate_long_balls
+    )
+    long_acc = (
+        dist.long_ball_accuracy_pct
+        if (dist and dist.long_ball_accuracy_pct is not None)
+        else details.passing.accurate_long_balls_pct
+    )
+    dist_xa = (
+        dist.expected_assists
+        if (dist and dist.expected_assists is not None)
+        else details.passing.xa
+    )
+
+    dist_parts: list[tuple[float, float]] = []
+    if pass_acc is not None and math.isfinite(pass_acc):
+        dist_parts.append((_clamp(25.0 + ((pass_acc - 55.0) / 35.0) * 75.0, 5.0, 100.0), 0.35))
+    if succ_passes is not None:
+        p90 = succ_passes / mins_90
+        dist_parts.append((_clamp(35.0 + ((p90 - 14.0) / 24.0) * 63.0, 10.0, 100.0), 0.20))
+    if long_acc is not None and math.isfinite(long_acc):
+        dist_parts.append((_clamp(25.0 + ((long_acc - 25.0) / 43.0) * 75.0, 5.0, 100.0), 0.25))
+    if acc_long is not None:
+        lb_p90 = acc_long / mins_90
+        dist_parts.append((_clamp(30.0 + ((lb_p90 - 2.0) / 7.0) * 70.0, 10.0, 100.0), 0.15))
+    if dist_xa is not None and math.isfinite(dist_xa):
+        dist_parts.append((_clamp(55.0 + dist_xa * 300.0, 55.0, 100.0), 0.05))
+
+    distribution_score: int | None = None
+    if dist_parts:
+        w_sum = sum(w for _, w in dist_parts)
+        dist_weighted = sum(s * w for s, w in dist_parts) / w_sum
+        dist_damped = 50.0 + (dist_weighted - 50.0) * sample_damp
+        distribution_score = _clamp_int(dist_damped, 0, 100)
+
+    # 3. `discipline` (base weight 10%): starts at 100, -15/yellow, -40/red, clamped [0, 100]
+    discipline_score: int | None = None
+    if disc.yellow_cards is not None or disc.red_cards is not None:
+        yc = disc.yellow_cards or 0
+        rc = disc.red_cards or 0
+        discipline_score = _clamp_int(100.0 - 15.0 * yc - 40.0 * rc, 0, 100)
+
+    return CategoryScores(
+        shooting=None,
+        passing=None,
+        possession=None,
+        defending=None,
+        discipline=discipline_score,
+        goalkeeping=goalkeeping_score,
+        distribution=distribution_score,
+    )
+
+
+def compute_gk_luck_status(goals_prevented: float | None) -> LuckStatus:
+    """For goalkeepers, derive performance trend from live `goals_prevented` instead of Goals vs. xG."""
+    if goals_prevented is None or not math.isfinite(goals_prevented):
+        return "FAIR"
+    if goals_prevented >= 1.5:
+        return "OVERPERFORMING"
+    if goals_prevented <= -1.5:
+        return "UNDERPERFORMING"
+    return "FAIR"
+
+
 def compute_weighted_category_index(
     category_scores: CategoryScores,
     position: Position,
@@ -257,10 +476,17 @@ def compute_upside_bonus(
     assists: int = 0,
     xa: float = 0.0,
     minutes_played_season: int = 0,
+    penalties_saved: int | None = None,
+    goals_prevented: float | None = None,
 ) -> tuple[float, int, str | None]:
     """
     Asymmetric, strictly non-negative (`>= 0`) upside / scorer bonus added on top of the
     position-weighted base index. Classic specialists receive 0 (never a penalty).
+
+    For `GK` (max +10 pts, strictly >= 0):
+      - Penalty bonus: `penalties_saved >= 1` -> `+3` per saved penalty (max `+6`, 0 faced/saved = `0`)
+      - Distribution bonus: `distribution > 75` -> up to `+4` (`((distribution - 75) / 25) * 4`)
+      - Shot-stopping bonus: `goals_prevented >= 2.0` -> up to `+3` (damped below 270 min)
 
     Returns `(upside_exact_float, upside_bonus_int, upside_bonus_label)`.
     """
@@ -310,9 +536,21 @@ def compute_upside_bonus(
         upside_exact = min(6.0, max(0.0, pass_part + def_part))
         label = "Rohpunkte-Bonus" if def_part > pass_part else "Vorbereiter-Bonus"
     elif position == "GK":
-        if pa is not None and pa > 75:
-            upside_exact = min(4.0, max(0.0, ((pa - 75.0) / 25.0) * 4.0))
-        label = "Spieleröffnungs-Bonus"
+        pen_part = min(6.0, float(penalties_saved) * 3.0) if (penalties_saved is not None and penalties_saved >= 1) else 0.0
+        dist_val = category_scores.distribution if category_scores.distribution is not None else pa
+        dist_part = min(4.0, ((dist_val - 75.0) / 25.0) * 4.0) if (dist_val is not None and dist_val > 75) else 0.0
+        shot_part = (
+            min(3.0, (1.0 + (goals_prevented - 2.0) * 0.8) * sample_damp)
+            if (goals_prevented is not None and math.isfinite(goals_prevented) and goals_prevented >= 2.0)
+            else 0.0
+        )
+        upside_exact = min(10.0, max(0.0, pen_part + dist_part + shot_part))
+        if pen_part > 0.0 and pen_part >= shot_part and pen_part >= dist_part:
+            label = "Elfmeter-Killer"
+        elif shot_part > 0.0 and shot_part >= dist_part:
+            label = "Shot-Stopper-Bonus"
+        elif dist_part > 0.0:
+            label = "Spieleröffnungs-Bonus"
 
     upside_int = int(round(upside_exact))
     final_label = label if upside_int >= 2 else None
@@ -827,6 +1065,7 @@ class ScoringEngine:
             has_injured_competitor=len(injured_competitors) > 0,
             own_absence=own_absence,
             predicted_xi_status=raw.predicted_xi_status,
+            position=raw.position,
         )
 
         # F. Multi-stage Kickbase Matchday Points Prediction for upcoming BL match
@@ -1054,6 +1293,11 @@ class ScoringEngine:
         has_expected = details.shooting.xg is not None or details.passing.xa is not None
 
         if minutes <= 0 or matches <= 0:
+            zero_weights = (
+                CategoryWeights(goalkeeping=0, distribution=0, discipline=0)
+                if raw.position == "GK"
+                else CategoryWeights()
+            )
             return Performance(
                 index_score=0,
                 upside_bonus=0,
@@ -1068,7 +1312,53 @@ class ScoringEngine:
                 xa=0.0,
                 set_piece_taker=is_set_piece_override,
                 category_scores=CategoryScores(),
-                category_weights=CategoryWeights(),
+                category_weights=zero_weights,
+                details=details,
+            )
+
+        # Dedicated 3-category Goalkeeper performance rating (`goalkeeping` 70%, `distribution` 20%, `discipline` 10%)
+        if raw.position == "GK":
+            gk_det = details.goalkeeping
+            dist_det = details.distribution
+            gk_xa = (
+                dist_det.expected_assists
+                if (dist_det is not None and dist_det.expected_assists is not None)
+                else xa_val
+            )
+            gk_gp = (
+                gk_det.goals_prevented
+                if (gk_det is not None and gk_det.goals_prevented is not None)
+                else raw.goals_prevented
+            )
+            gk_pens_saved = gk_det.penalties_saved if gk_det is not None else None
+
+            category_scores = compute_gk_category_scores(raw)
+            base_index_float, category_weights = _compute_weighted_category_index_exact(category_scores, "GK")
+            upside_exact, upside_bonus, upside_bonus_label = compute_upside_bonus(
+                category_scores=category_scores,
+                position="GK",
+                minutes_played_season=minutes,
+                penalties_saved=gk_pens_saved,
+                goals_prevented=gk_gp,
+            )
+            index_score = min(100, _clamp_int(base_index_float + upside_exact, 0, 100))
+            luck_status = compute_gk_luck_status(gk_gp)
+
+            return Performance(
+                index_score=index_score,
+                upside_bonus=upside_bonus,
+                upside_bonus_label=upside_bonus_label,
+                data_source=raw.performance_source,
+                minutes_played_season=minutes,
+                matches_played_season=matches,
+                luck_status=luck_status,
+                goals_actual=goals_actual,
+                xg=round(max(0.0, xg_val), 2),
+                assists_actual=assists_actual,
+                xa=round(max(0.0, gk_xa), 2),
+                set_piece_taker=is_set_piece_override,
+                category_scores=category_scores,
+                category_weights=category_weights,
                 details=details,
             )
 
@@ -1259,6 +1549,7 @@ class ScoringEngine:
         has_injured_competitor: bool,
         own_absence: TeamUnavailablePlayer | None,
         predicted_xi_status: PredictedXiStatus = "UNKNOWN",
+        position: Position = "MID",
     ) -> str:
         # Highest priority: clearly lead with the German absence reason
         if own_absence is not None:
@@ -1303,10 +1594,16 @@ class ScoringEngine:
         elif performance.index_score <= 38:
             negatives.append("schwacher Performance-Trend")
 
-        if performance.luck_status == "UNDERPERFORMING":
-            positives.append("Breakout-Potenzial laut xG/xA")
-        elif performance.luck_status == "OVERPERFORMING":
-            negatives.append("Regressionsrisiko über xG/xA")
+        if position == "GK":
+            if performance.luck_status == "OVERPERFORMING":
+                positives.append("starkes Shot-Stopping (Tore verhindert)")
+            elif performance.luck_status == "UNDERPERFORMING":
+                negatives.append("unter Erwartung bei verhinderten Toren")
+        else:
+            if performance.luck_status == "UNDERPERFORMING":
+                positives.append("Breakout-Potenzial laut xG/xA")
+            elif performance.luck_status == "OVERPERFORMING":
+                negatives.append("Regressionsrisiko über xG/xA")
 
         if avg_diff <= 2.3:
             positives.append("machbare nächste Gegner")

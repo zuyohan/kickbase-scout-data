@@ -70,11 +70,9 @@ POSITION_CATEGORY_WEIGHTS: dict[str, dict[str, float]] = {
         "shooting": 0.05,
     },
     "GK": {
-        "defending": 0.65,
-        "passing": 0.25,
+        "goalkeeping": 0.70,
+        "distribution": 0.20,
         "discipline": 0.10,
-        "shooting": 0.00,
-        "possession": 0.00,
     },
 }
 

@@ -117,6 +117,9 @@ _METRIC_BASELINE_P90: dict[Position, dict[str, float]] = {
         "fouls_committed": 0.05,
         "dribbled_past": 0.05,
         "saves": 3.0,
+        "high_claims": 0.6,
+        "acted_as_sweeper": 0.6,
+        "errors_led_to_goal": 0.05,
     },
     "DEF": {
         "successful_passes": 48.0,
@@ -358,46 +361,90 @@ def _compute_raw_points(
         return baselines[metric_key] * quality_scale * actual_90s
 
     if minutes > 0:
-        # Attacking & possession raw actions (season totals)
-        pass_w = _PASS_WEIGHT_BY_POS[pos]
-        sot_w = _SOT_WEIGHT_BY_POS[pos]
-
-        att_total = (
-            _season_val(pa.successful_passes, "successful_passes") * pass_w
-            + _season_val(pa.accurate_long_balls, "accurate_long_balls") * 2.1
-            + _season_val(pa.line_breaking_passes, "line_breaking_passes") * 1.35
-            + _season_val(pa.chances_created, "chances_created") * 5.2
-            + _season_val(pa.big_chances_created, "big_chances_created") * 9.5
-            + _season_val(sh.shots_on_target, "shots_on_target") * sot_w
-            + _season_val(po.successful_dribbles, "successful_dribbles") * 3.4
-            + _season_val(po.duels_won, "duels_won") * 1.8
-            + _season_val(po.aerial_duels_won, "aerial_duels_won") * 1.6
-            + _season_val(po.fouls_won, "fouls_won") * 1.5
-            - _season_val(po.dispossessed, "dispossessed") * 2.4
-        )
-
-        # Pass accuracy bonus/malus (centered around 80% for outfield, 75% for GK)
-        if pa.successful_passes_pct is not None:
-            ref_acc = 75.0 if pos == "GK" else 80.0
-            acc_delta_p90 = _clamp((pa.successful_passes_pct - ref_acc) * 0.55, -6.0, 9.0)
-            att_total += acc_delta_p90 * actual_90s
-
-        # Defensive raw actions (season totals)
-        def_total = (
-            _season_val(df.tackles, "tackles") * 2.8
-            + _season_val(df.interceptions, "interceptions") * 3.2
-            + _season_val(df.recoveries, "recoveries") * 1.2
-            + _season_val(df.clearances, "clearances") * 2.0
-            - _season_val(df.fouls_committed, "fouls_committed") * 2.0
-            - _season_val(df.dribbled_past, "dribbled_past") * 2.4
-        )
-
         if pos == "GK":
-            saves_val = float(raw.saves) if raw.saves > 0 else baselines["saves"] * quality_scale * actual_90s
-            def_total += saves_val * 10.5
-            if raw.goals_prevented is not None:
-                gp_p90 = _clamp(raw.goals_prevented / max(actual_90s, 1.0), -0.8, 0.8)
-                def_total += gp_p90 * 16.0 * actual_90s
+            # Dedicated GK raw points directly from live FotMob Goalkeeping & Distribution stats
+            gk = details.goalkeeping
+            dist = details.distribution
+
+            gk_passes = (
+                dist.successful_passes
+                if (dist is not None and dist.successful_passes is not None)
+                else pa.successful_passes
+            )
+            gk_pass_acc = (
+                dist.pass_accuracy_pct
+                if (dist is not None and dist.pass_accuracy_pct is not None)
+                else pa.successful_passes_pct
+            )
+            gk_long_balls = (
+                dist.accurate_long_balls
+                if (dist is not None and dist.accurate_long_balls is not None)
+                else pa.accurate_long_balls
+            )
+            gk_saves = (
+                gk.saves
+                if (gk is not None and gk.saves is not None)
+                else (raw.saves if raw.saves > 0 else None)
+            )
+            gk_gp = (
+                gk.goals_prevented
+                if (gk is not None and gk.goals_prevented is not None)
+                else raw.goals_prevented
+            )
+            gk_high_claims = gk.high_claims if (gk is not None and gk.high_claims is not None) else None
+            gk_sweeper = gk.acted_as_sweeper if (gk is not None and gk.acted_as_sweeper is not None) else None
+            gk_errors = gk.errors_led_to_goal if (gk is not None and gk.errors_led_to_goal is not None) else None
+
+            att_total = (
+                _season_val(gk_passes, "successful_passes") * _PASS_WEIGHT_BY_POS["GK"]
+                + _season_val(gk_long_balls, "accurate_long_balls") * 2.4
+            )
+            if gk_pass_acc is not None:
+                acc_delta_p90 = _clamp((gk_pass_acc - 75.0) * 0.55, -6.0, 9.0)
+                att_total += acc_delta_p90 * actual_90s
+
+            def_total = (
+                _season_val(gk_saves, "saves") * 10.5
+                + _season_val(gk_high_claims, "high_claims") * 4.5
+                + _season_val(gk_sweeper, "acted_as_sweeper") * 5.0
+                - _season_val(gk_errors, "errors_led_to_goal") * 22.0
+            )
+            if gk_gp is not None:
+                gp_p90 = _clamp(gk_gp / max(actual_90s, 1.0), -0.8, 0.8)
+                def_total += gp_p90 * 18.0 * actual_90s
+        else:
+            # Attacking & possession raw actions (season totals)
+            pass_w = _PASS_WEIGHT_BY_POS[pos]
+            sot_w = _SOT_WEIGHT_BY_POS[pos]
+
+            att_total = (
+                _season_val(pa.successful_passes, "successful_passes") * pass_w
+                + _season_val(pa.accurate_long_balls, "accurate_long_balls") * 2.1
+                + _season_val(pa.line_breaking_passes, "line_breaking_passes") * 1.35
+                + _season_val(pa.chances_created, "chances_created") * 5.2
+                + _season_val(pa.big_chances_created, "big_chances_created") * 9.5
+                + _season_val(sh.shots_on_target, "shots_on_target") * sot_w
+                + _season_val(po.successful_dribbles, "successful_dribbles") * 3.4
+                + _season_val(po.duels_won, "duels_won") * 1.8
+                + _season_val(po.aerial_duels_won, "aerial_duels_won") * 1.6
+                + _season_val(po.fouls_won, "fouls_won") * 1.5
+                - _season_val(po.dispossessed, "dispossessed") * 2.4
+            )
+
+            # Pass accuracy bonus/malus (centered around 80% for outfield)
+            if pa.successful_passes_pct is not None:
+                acc_delta_p90 = _clamp((pa.successful_passes_pct - 80.0) * 0.55, -6.0, 9.0)
+                att_total += acc_delta_p90 * actual_90s
+
+            # Defensive raw actions (season totals)
+            def_total = (
+                _season_val(df.tackles, "tackles") * 2.8
+                + _season_val(df.interceptions, "interceptions") * 3.2
+                + _season_val(df.recoveries, "recoveries") * 1.2
+                + _season_val(df.clearances, "clearances") * 2.0
+                - _season_val(df.fouls_committed, "fouls_committed") * 2.0
+                - _season_val(df.dribbled_past, "dribbled_past") * 2.4
+            )
 
         # Empirical Bayes shrinkage toward positional baseline below 270 season minutes
         prior_mins = max(0.0, BAYESIAN_MIN_THRESHOLD - float(minutes))
@@ -687,8 +734,13 @@ def _build_German_factors(
 
     # 4. Main scoring driver (scorer upside vs. raw-point floor vs. clean sheet)
     if position == "GK":
+        gk_det = performance.details.goalkeeping
+        gp_note = ""
+        if gk_det is not None and gk_det.goals_prevented is not None:
+            sign = "+" if gk_det.goals_prevented > 0 else ""
+            gp_note = f", {sign}{_fmt_de(gk_det.goals_prevented)} Tore verh."
         factors.append(
-            f"TW-Profil: ~{round(raw_points)} Roh-Pkt. (Paraden/Pässe) & {round(p_cs * 100)} % Zu-Null-Chance"
+            f"TW-Profil: ~{round(raw_points)} Roh-Pkt. (Paraden/Strafraum/Pässe{gp_note}) & {round(p_cs * 100)} % Zu-Null"
         )
     elif scorer_points >= 35.0:
         sp_tag = " inkl. Standard-Bonus" if performance.set_piece_taker else ""
