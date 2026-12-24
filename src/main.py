@@ -473,6 +473,21 @@ def _print_diagnostic_summary(
             f"Int={df['interceptions']}, Rec={df['recoveries']}, xGA={df['xg_against_on_pitch']}"
         )
         print(f"      Physical        : {ph}")
+        avail = sp.get("availability") or {}
+        hlth = sp.get("health") or {}
+        comp = (sp.get("context") or {}).get("competition_status") or {}
+        print(
+            f"      Availability    : Starts={avail.get('starts_season')}/{avail.get('team_matches_season')} "
+            f"({avail.get('start_rate_pct')} %) | Min-Quote={avail.get('minutes_rate_pct')} %"
+        )
+        print(
+            f"      Health          : {hlth.get('status')} | FitNextBL={hlth.get('fit_for_next_bl_match')} | "
+            f"DaysOut={hlth.get('estimated_days_out')} | {hlth.get('prognosis_note')}"
+        )
+        print(
+            f"      Competition     : {comp.get('level')} (Konkurrenten={comp.get('total_competitors')}, "
+            f"Ausfälle={comp.get('injured_count')}: {comp.get('injured_names')})"
+        )
 
     # Teams Briefing Summary & 3 absence examples + 2 real clubs directly from public/players_data.json
     teams_map = saved.get("teams") or {}
@@ -536,6 +551,35 @@ def _print_diagnostic_summary(
         print(
             f"      * {sp['name']} ({sp['team_short']}): [{first_q['sentiment']}] "
             f"{first_q['source']} ({first_q['date']}) — {first_q['bullet']}"
+        )
+
+    # Health & Competition Summary across all players
+    health_counts = Counter((p.get("health") or {}).get("status", "FIT") for p in players)
+    fit_next_counts = Counter((p.get("health") or {}).get("fit_for_next_bl_match", "YES") for p in players)
+    comp_counts = Counter(
+        ((p.get("context") or {}).get("competition_status") or {}).get("level", "NORMAL")
+        for p in players
+    )
+    print("\n  Fitness-Prognose (`health`) & Positions-Konkurrenz (`competition_status`):")
+    print(
+        f"    - Health Status   : FIT={health_counts['FIT']} | DOUBTFUL={health_counts['DOUBTFUL']} | "
+        f"INJURED={health_counts['INJURED']} | SUSPENDED={health_counts['SUSPENDED']}"
+    )
+    print(
+        f"    - Fit nächster ST : YES={fit_next_counts['YES']} | MAYBE={fit_next_counts['MAYBE']} | NO={fit_next_counts['NO']}"
+    )
+    print(
+        f"    - Konkurrenz      : COMPETITOR_INJURED={comp_counts['COMPETITOR_INJURED']} | "
+        f"LOW={comp_counts['LOW_COMPETITION']} | NORMAL={comp_counts['NORMAL']} | HIGH={comp_counts['HIGH_COMPETITION']}"
+    )
+    injured_samples = [
+        p for p in players if (p.get("health") or {}).get("status") in ("INJURED", "SUSPENDED", "DOUBTFUL")
+    ][:3]
+    for isamp in injured_samples:
+        h = isamp["health"]
+        print(
+            f"      * {isamp['name']} ({isamp['team_short']}): [{h['status']}] fit={h['fit_for_next_bl_match']}, "
+            f"days={h['estimated_days_out']} — {h['prognosis_note']}"
         )
 
     print(

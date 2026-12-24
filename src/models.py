@@ -16,6 +16,9 @@ PressSentiment = Literal["POSITIVE", "NEUTRAL", "WARNING"]
 PerformanceDataSource = Literal["fotmob", "mixed", "fallback"]
 UnavailableType = Literal["INJURED", "SUSPENDED"]
 PredictedXiStatus = Literal["STARTER", "BENCH", "UNKNOWN"]
+HealthStatus = Literal["FIT", "DOUBTFUL", "INJURED", "SUSPENDED"]
+FitForNextMatch = Literal["YES", "MAYBE", "NO"]
+CompetitionLevel = Literal["COMPETITOR_INJURED", "LOW_COMPETITION", "NORMAL", "HIGH_COMPETITION"]
 
 
 def _ensure_finite(value: float, digits: int = 2) -> float:
@@ -224,11 +227,41 @@ class UpcomingBundesligaMatch(StrictBaseModel):
     difficulty: int = Field(ge=1, le=5)
 
 
+class PlayerAvailability(StrictBaseModel):
+    starts_season: int = Field(default=0, ge=0)
+    team_matches_season: int = Field(default=0, ge=0)
+    minutes_played_season: int = Field(default=0, ge=0)
+    start_rate_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    minutes_rate_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+
+    @field_validator("start_rate_pct", "minutes_rate_pct")
+    @classmethod
+    def validate_rates(cls, value: float) -> float:
+        return _ensure_finite(value, digits=1)
+
+
+class PlayerHealth(StrictBaseModel):
+    status: HealthStatus = "FIT"
+    reason: str | None = Field(default=None)
+    expected_return: str | None = Field(default=None)
+    estimated_days_out: int | None = Field(default=0, ge=0)
+    fit_for_next_bl_match: FitForNextMatch = "YES"
+    prognosis_note: str = Field(default="Fit und einsatzbereit.", min_length=1, max_length=180)
+
+
+class CompetitionStatus(StrictBaseModel):
+    level: CompetitionLevel = "NORMAL"
+    total_competitors: int = Field(default=0, ge=0)
+    injured_count: int = Field(default=0, ge=0)
+    injured_names: list[str] = Field(default_factory=list)
+
+
 class PlayerContext(StrictBaseModel):
     yellow_cards: int = Field(ge=0)
     suspension_risk: bool
     injured_competitors: list[InjuredCompetitor] = Field(default_factory=list)
     upcoming_bundesliga: list[UpcomingBundesligaMatch] = Field(default_factory=list)
+    competition_status: CompetitionStatus = Field(default_factory=CompetitionStatus)
 
 
 class PlayerRecord(StrictBaseModel):
@@ -239,6 +272,8 @@ class PlayerRecord(StrictBaseModel):
     team_short: str = Field(min_length=2, max_length=5)
     position: Position
     recommendation: Recommendation
+    availability: PlayerAvailability = Field(default_factory=PlayerAvailability)
+    health: PlayerHealth = Field(default_factory=PlayerHealth)
     workload: Workload
     performance: Performance
     press: list[PressItem] = Field(default_factory=list)

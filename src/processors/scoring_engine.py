@@ -20,9 +20,13 @@ from src.collectors.context_collector import ContextBundle
 from src.config import POSITION_CATEGORY_WEIGHTS, SCORING_WEIGHTS, VERDICT_THRESHOLDS
 from src.models import (
     CategoryScores,
+    CompetitionLevel,
+    CompetitionStatus,
     LuckStatus,
     Performance,
+    PlayerAvailability,
     PlayerContext,
+    PlayerHealth,
     PlayerRecord,
     Position,
     PredictedXiStatus,
@@ -37,6 +41,7 @@ from src.models import (
     Verdict,
     Workload,
 )
+from src.processors.injury_prognosis import compute_player_health
 from src.utils.matching import make_short_name, normalize_ascii_simple, normalize_name, player_match_key
 
 CATEGORY_NAMES: tuple[str, ...] = (
@@ -244,6 +249,139 @@ def compute_verdict(buy_score: int) -> Verdict:
     return "AVOID"
 
 
+_DISPLAY_SURNAME_PARTICLES = {
+    "van",
+    "von",
+    "de",
+    "del",
+    "della",
+    "der",
+    "den",
+    "da",
+    "di",
+    "do",
+    "dos",
+    "el",
+    "al",
+    "st",
+    "st.",
+    "le",
+    "la",
+}
+
+
+def extract_display_surname(full_name: str) -> str:
+    """Extract clean display surname preserving capitalization, accents & surname particles (e.g. 'de Ligt')."""
+    tokens = [t for t in full_name.strip().split() if t]
+    if not tokens:
+        return ""
+    if len(tokens) == 1:
+        return tokens[0]
+    rest = tokens[1:]
+    idx = len(rest) - 1
+    while idx > 0 and rest[idx - 1].lower() in _DISPLAY_SURNAME_PARTICLES:
+        idx -= 1
+    return " ".join(rest[idx:])
+
+
+def compute_player_availability(
+    starts_season: int,
+    team_matches_season: int,
+    minutes_played_season: int,
+) -> PlayerAvailability:
+    """Compute season startelf & minutes availability rates rounded to 1 decimal place."""
+    team_matches = max(1, int(team_matches_season))
+    starts = max(0, min(int(starts_season), team_matches))
+    minutes = max(0, int(minutes_played_season))
+    start_rate = round(min(100.0, (starts / max(1, team_matches)) * 100.0), 1)
+    minutes_rate = round(min(100.0, (minutes / max(1, team_matches * 90)) * 100.0), 1)
+    return PlayerAvailability(
+        starts_season=starts,
+        team_matches_season=team_matches,
+        minutes_played_season=minutes,
+        start_rate_pct=start_rate,
+        minutes_rate_pct=minutes_rate,
+    )
+
+
+def compute_competition_status(
+    player: RawPlayerStats,
+    squad_players: list[RawPlayerStats],
+    unavailable_team_players: list[TeamUnavailablePlayer] | None = None,
+    injured_competitor_names: list[str] | None = None,
+    team_matches_season: int = 10,
+) -> CompetitionStatus:
+    """
+    Compute positional squad competition status (`COMPETITOR_INJURED`, `LOW_COMPETITION`,
+    `NORMAL`, `HIGH_COMPETITION`) for a player within his own club & position.
+    """
+    self_norm_g = normalize_name(player.name)
+    self_norm_s = normalize_ascii_simple(player.name)
+    min_minutes_threshold = 45 if team_matches_season <= 3 else 90
+    min_games_threshold = 1 if team_matches_season <= 2 else 3
+
+    # Relevant competitors = other squad players at the same club & position with meaningful appearances
+    seen_comp_keys: set[str] = set()
+    for other in squad_players:
+        if other.team_short != player.team_short or other.position != player.position:
+            continue
+        o_g = normalize_name(other.name)
+        o_s = normalize_ascii_simple(other.name)
+        if o_g == self_norm_g or o_s == self_norm_s:
+            continue
+        if other.minutes >= min_minutes_threshold or other.games >= min_games_threshold:
+            seen_comp_keys.add(o_g or o_s)
+
+    total_competitors = len(seen_comp_keys)
+
+    # Unavailable positional competitors (injured or suspended teammates at the same position, excluding self)
+    unavail_surnames: list[str] = []
+    seen_unavail_keys: set[str] = set()
+
+    if unavailable_team_players:
+        for u in unavailable_team_players:
+            if u.position != player.position:
+                continue
+            u_g = normalize_name(u.name)
+            u_s = normalize_ascii_simple(u.name)
+            if u_g == self_norm_g or u_s == self_norm_s or u_g in seen_unavail_keys:
+                continue
+            seen_unavail_keys.add(u_g)
+            surname = extract_display_surname(u.name)
+            if surname:
+                unavail_surnames.append(surname)
+
+    if injured_competitor_names:
+        for raw_name in injured_competitor_names:
+            u_g = normalize_name(raw_name)
+            u_s = normalize_ascii_simple(raw_name)
+            if not u_g or u_g == self_norm_g or u_s == self_norm_s or u_g in seen_unavail_keys:
+                continue
+            seen_unavail_keys.add(u_g)
+            surname = extract_display_surname(raw_name)
+            if surname:
+                unavail_surnames.append(surname)
+
+    unavail_surnames.sort(key=lambda s: normalize_ascii_simple(s))
+    injured_count = len(unavail_surnames)
+
+    if injured_count >= 1:
+        level: CompetitionLevel = "COMPETITOR_INJURED"
+    elif total_competitors <= 1:
+        level = "LOW_COMPETITION"
+    elif total_competitors >= 4:
+        level = "HIGH_COMPETITION"
+    else:
+        level = "NORMAL"
+
+    return CompetitionStatus(
+        level=level,
+        total_competitors=total_competitors,
+        injured_count=injured_count,
+        injured_names=unavail_surnames,
+    )
+
+
 class ScoringEngine:
     """Computes complete `PlayerRecord` entries dynamically from live Bundesliga data."""
 
@@ -263,6 +401,9 @@ class ScoringEngine:
         category_composites = self._build_category_composite_distributions(
             raw_players, cohort_distributions
         )
+        squad_by_team: dict[str, list[RawPlayerStats]] = {}
+        for p in raw_players:
+            squad_by_team.setdefault(p.team_short, []).append(p)
 
         scored: list[PlayerRecord] = []
         for raw in raw_players:
@@ -275,6 +416,7 @@ class ScoringEngine:
                 cohort_distributions=cohort_distributions,
                 category_composites=category_composites,
                 teams=teams,
+                club_squad=squad_by_team.get(raw.team_short, []),
             )
             scored.append(record)
 
@@ -437,11 +579,17 @@ class ScoringEngine:
         cohort_distributions: dict[Position, dict[str, list[list[float]]]] | None = None,
         category_composites: dict[Position, dict[str, list[float]]] | None = None,
         teams: dict[str, TeamInfo] | None = None,
+        club_squad: list[RawPlayerStats] | None = None,
     ) -> PlayerRecord:
         p_key = player_match_key(raw.name, raw.team_short)
         name_simple = normalize_ascii_simple(raw.name)
         standing = schedule.standings.get(raw.team_short)
-        team_matches = max(standing.matches if standing else 0, raw.games, 1)
+        team_matches = max(
+            standing.matches if standing and standing.matches > 0 else schedule.current_matchday,
+            raw.games,
+            raw.starts,
+            1,
+        )
 
         own_absence = self._find_own_absence(raw=raw, context=context, teams=teams)
         is_self_unavailable = own_absence is not None
@@ -450,6 +598,27 @@ class ScoringEngine:
         rest_days = schedule.rest_days_by_team.get(raw.team_short, 7)
         next_bl_date_str = schedule.next_bl_date_by_team.get(raw.team_short)
         next_bl_date = date.fromisoformat(next_bl_date_str) if next_bl_date_str else None
+        next_bl_matchday = (
+            upcoming_bl[0].matchday
+            if upcoming_bl
+            else min(34, schedule.current_matchday + 1)
+        )
+
+        # A0. Season availability (starts, team matches, minutes, start_rate_pct, minutes_rate_pct)
+        availability = compute_player_availability(
+            starts_season=raw.starts,
+            team_matches_season=team_matches,
+            minutes_played_season=raw.minutes,
+        )
+
+        # A1. Structured injury, suspension & fitness prognosis (`health`)
+        health = compute_player_health(
+            own_absence=own_absence,
+            ref_date=ref_date,
+            next_bl_date=next_bl_date,
+            next_bl_matchday=next_bl_matchday,
+            recent_press=press_items,
+        )
 
         # A. Workload, rotation & Schonungs-Bonus
         workload, recent_bl_starts, recent_bl_count = self._compute_workload(
@@ -485,18 +654,39 @@ class ScoringEngine:
             category_composites=category_composites,
         )
 
-        # Context: yellow cards & suspension risk (4, 9, 14 in Bundesliga)
+        # Context: yellow cards, suspension risk & structured positional competition status
         yellow_cards = (
             raw.performance_details.discipline.yellow_cards
             if raw.performance_details.discipline.yellow_cards is not None
             else raw.yellow_cards
         )
         suspension_risk = yellow_cards in (4, 9, 14)
+
+        team_unavail_list: list[TeamUnavailablePlayer] = []
+        if teams:
+            t_info = teams.get(raw.team)
+            if t_info is None:
+                for info in teams.values():
+                    if info.team_short == raw.team_short:
+                        t_info = info
+                        break
+            if t_info is not None:
+                team_unavail_list = t_info.unavailable_players
+
+        competition_status = compute_competition_status(
+            player=raw,
+            squad_players=club_squad if club_squad is not None else [raw],
+            unavailable_team_players=team_unavail_list,
+            injured_competitor_names=[c.name for c in injured_competitors],
+            team_matches_season=team_matches,
+        )
+
         player_context = PlayerContext(
             yellow_cards=yellow_cards,
             suspension_risk=suspension_risk,
             injured_competitors=injured_competitors,
             upcoming_bundesliga=upcoming_bl,
+            competition_status=competition_status,
         )
 
         # E. Weighted Buy-Score & Verdict (index_score = 30% factor; own absence enforces AVOID + cap)
@@ -541,6 +731,8 @@ class ScoringEngine:
                 startelf_probability=startelf_prob,
                 summary_reason=summary_reason,
             ),
+            availability=availability,
+            health=health,
             workload=workload,
             performance=performance,
             press=press_items[:3],
