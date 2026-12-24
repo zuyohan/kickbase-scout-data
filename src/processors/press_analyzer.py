@@ -156,6 +156,7 @@ class GeminiDetectedAbsence(BaseModel):
     type: Literal["INJURED", "SUSPENDED"]
     reason: str
     expected_return: str | None = None
+    source_date: str | None = None
 
 
 class GeminiClubAnalysisResponse(BaseModel):
@@ -410,8 +411,16 @@ def parse_gemini_club_response(
     for p_key in press_by_key:
         press_by_key[p_key].sort(key=lambda item: item.date, reverse=True)
 
+    _RECOVERY_REASON_RE = re.compile(
+        r"\b(?:wieder\s+fit|entwarnung|zurück\s+im\s+(?:mannschafts)?training|"
+        r"war\s+verletzt|genesen|comeback|überstanden|trainiert\s+wieder)\b",
+        re.IGNORECASE,
+    )
+
     detected_absences: list[InjuryEntry] = []
     seen_absences: set[str] = set()
+    valid_fallback_date = fallback_date if re.match(r"^\d{4}-\d{2}-\d{2}$", fallback_date or "") else None
+
     for row in raw_obj.get("detected_absences") or []:
         if not isinstance(row, dict):
             continue
@@ -421,6 +430,10 @@ def parse_gemini_club_response(
         if not resolved_name:
             continue
 
+        raw_reason_text = str(row.get("reason") or "").strip()
+        if raw_reason_text and _RECOVERY_REASON_RE.search(raw_reason_text):
+            continue
+
         abs_key = player_match_key(resolved_name, team_short)
         if abs_key in seen_absences:
             continue
@@ -428,9 +441,14 @@ def parse_gemini_club_response(
 
         u_type_raw = str(row.get("type") or "INJURED").strip().upper()
         u_type: UnavailableType = "SUSPENDED" if u_type_raw == "SUSPENDED" else "INJURED"
-        reason = translate_absence_reason(str(row.get("reason") or ("Gesperrt" if u_type == "SUSPENDED" else "Verletzt")))
+        reason = translate_absence_reason(raw_reason_text or ("Gesperrt" if u_type == "SUSPENDED" else "Verletzt"))
         exp_raw = row.get("expected_return")
         exp_str = translate_expected_return(str(exp_raw) if exp_raw is not None else None) or "Unbekannt"
+
+        src_date_raw = str(row.get("source_date") or "").strip()
+        reported_date = (
+            src_date_raw if re.match(r"^\d{4}-\d{2}-\d{2}$", src_date_raw) else valid_fallback_date
+        )
 
         detected_absences.append(
             InjuryEntry(
@@ -441,6 +459,8 @@ def parse_gemini_club_response(
                 expected_return=exp_str,
                 source="gemini-pk",
                 unavailable_type=u_type,
+                reported_date=reported_date,
+                confirmed_by_fotmob=False,
             )
         )
 
@@ -671,9 +691,14 @@ class PressAnalyzer:
                 f"Erfinde KEINE Aussagen, die nicht im Text stehen.\n"
                 f"   - `sentiment` MUSS exakt `POSITIVE`, `NEUTRAL` oder `WARNING` sein.\n"
                 f"   - `date` im Format `YYYY-MM-DD` aus dem jeweiligen Artikel übernehmen.\n"
-                f"2. `detected_absences`: Liste ausschließlich Spieler auf, die laut den Texten aktuell verletzt, "
-                f"im Training ausgefallen oder gesperrt sind (`type`: `INJURED` oder `SUSPENDED`, `reason` auf Deutsch, "
-                f"`expected_return` auf Deutsch oder `null`). Keine Spieler aufnehmen, die als 'wieder fit' gemeldet werden.\n\n"
+                f"2. `detected_absences`: Nimm einen Spieler NUR DANN auf, wenn der Text eindeutig bestätigt, "
+                f"dass der Spieler AKTUELL noch verletzt oder gesperrt ist und für das nächste Pflichtspiel "
+                f"auszufallen droht (`type`: `INJURED` oder `SUSPENDED`, `reason` auf Deutsch, "
+                f"`expected_return` auf Deutsch oder `null`, `source_date`: `YYYY-MM-DD` des Artikels).\n"
+                f"   - STRIKTES VERBOT (NIEMALS in `detected_absences` aufnehmen): Vergangenheitsform "
+                f"('war verletzt', 'hatte Probleme', 'wurde von Verletzungen ausgebremst', 'überstanden'), "
+                f"Rückkehrer ('ist zurück im Mannschaftstraining', 'trainiert wieder', 'gibt Entwarnung', "
+                f"'wieder fit', 'Comeback') sowie fitte Spieler, die im Artikel nur neben verletzten Teamkollegen erwähnt werden!\n\n"
                 f"QUELLTEXTE ({club_name}):\n{context_text}"
             )
 

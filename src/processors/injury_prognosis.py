@@ -60,6 +60,22 @@ _DOUBTFUL_PRESS_RE = re.compile(
     re.IGNORECASE,
 )
 
+_PAST_OR_RECOVERY_PRESS_RE = re.compile(
+    r"\b(?:wieder\s+fit|topfit|comeback|zurück\s+im\s+(?:mannschafts)?training|"
+    r"trainiert\s+wieder|gibt\s+entwarnung|entwarnung|grünes\s+licht|überstanden|"
+    r"genesen|war\s+verletzt|hatte\s+probleme|ausgebremst)\b",
+    re.IGNORECASE,
+)
+
+_DOT_DATE_RE = re.compile(r"\b(\d{1,2})\.(\d{1,2})\.(20\d{2})\b")
+_DAY_MONTH_RE = re.compile(
+    r"\b(\d{1,2})\.?\s+"
+    r"(januar|january|februar|february|märz|maerz|march|april|mai|may|"
+    r"juni|june|juli|july|august|september|oktober|october|november|dezember|december)"
+    r"(?:\s+(20\d{2}))?\b",
+    re.IGNORECASE,
+)
+
 # Injury-type duration heuristics (midpoint days, ordered from most specific / severe down to mild)
 _INJURY_DAYS_HEURISTICS: tuple[tuple[re.Pattern[str], int], ...] = (
     # Tier 5: 120–240 days (ACL, Achilles, Fractures, Surgery)
@@ -86,6 +102,116 @@ _INJURY_DAYS_HEURISTICS: tuple[tuple[re.Pattern[str], int], ...] = (
         4,
     ),
 )
+
+
+def parse_expected_return_date(
+    expected_return: str | None,
+    ref_date: date,
+) -> date | None:
+    """
+    Parse a concrete calendar date from `expected_return` (ISO YYYY-MM-DD, DD.MM.YYYY,
+    day+month, or qualifier+month+optional year like 'Anfang Dezember 2026').
+    Returns `None` for relative phrases ('Wenige Tage', 'Nächstes Spiel') or unknown values.
+    """
+    if not expected_return or not expected_return.strip():
+        return None
+
+    normalized = translate_expected_return(expected_return, none_if_unknown=True)
+    if not normalized:
+        return None
+
+    low = normalized.strip().lower()
+
+    # 1. Exact ISO date (YYYY-MM-DD)
+    iso_m = re.match(r"^(\d{4}-\d{2}-\d{2})$", low)
+    if iso_m:
+        try:
+            return date.fromisoformat(iso_m.group(1))
+        except ValueError:
+            return None
+
+    # 2. German numeric date (DD.MM.YYYY)
+    dot_m = _DOT_DATE_RE.search(low)
+    if dot_m:
+        try:
+            return date(int(dot_m.group(3)), int(dot_m.group(2)), int(dot_m.group(1)))
+        except ValueError:
+            return None
+
+    # 3. Day + Month (+ optional year), e.g. "12. November 2026"
+    dm_m = _DAY_MONTH_RE.search(low)
+    if dm_m:
+        day_num = int(dm_m.group(1))
+        month_num = _MONTH_NAME_TO_NUM.get(dm_m.group(2).lower())
+        year_str = dm_m.group(3)
+        if month_num is not None:
+            if year_str:
+                year_num = int(year_str)
+            else:
+                # Within 120 days in the past -> same year; otherwise wrap to next year if month < ref_date.month
+                try:
+                    cand = date(ref_date.year, month_num, min(day_num, 28))
+                except ValueError:
+                    cand = date(ref_date.year, month_num, 15)
+                if (ref_date - cand).days > 120:
+                    year_num = ref_date.year + 1
+                else:
+                    year_num = ref_date.year
+            try:
+                return date(year_num, month_num, day_num)
+            except ValueError:
+                return date(year_num, month_num, min(day_num, 28))
+
+    # 4. Month expressions: "Anfang Januar 2027", "Mitte Februar", "Ende Dezember 2026"
+    m_month = _MONTH_PATTERN.search(low)
+    if m_month:
+        qualifier = (m_month.group(1) or "").lower()
+        month_name = m_month.group(2).lower()
+        year_str = m_month.group(3)
+
+        month_num = _MONTH_NAME_TO_NUM.get(month_name)
+        if month_num is None:
+            return None
+
+        if qualifier in ("anfang", "early"):
+            day_num = 5
+        elif qualifier in ("ende", "late"):
+            day_num = 26
+        else:
+            day_num = 15
+
+        if year_str:
+            year_num = int(year_str)
+        else:
+            try:
+                cand_same = date(ref_date.year, month_num, day_num)
+            except ValueError:
+                cand_same = date(ref_date.year, month_num, 25)
+            # If the month passed more than 120 days ago, treat as next calendar year;
+            # if it passed recently (<= 120 days ago, e.g. "Anfang Dezember" on Dec 24), keep current year.
+            if (ref_date - cand_same).days > 120:
+                year_num = ref_date.year + 1
+            else:
+                year_num = ref_date.year
+
+        try:
+            return date(year_num, month_num, day_num)
+        except ValueError:
+            return date(year_num, month_num, 25)
+
+    return None
+
+
+def is_return_date_expired(
+    expected_return: str | None,
+    ref_date: date,
+    grace_days: int = 7,
+) -> bool:
+    """Return True when `expected_return` parses to a concrete date more than `grace_days` in the past."""
+    target = parse_expected_return_date(expected_return, ref_date)
+    if target is None:
+        return False
+    return (ref_date - target).days > grace_days
 
 
 def estimate_days_from_return_text(
@@ -159,35 +285,10 @@ def estimate_days_from_return_text(
     if single_months:
         return max(7, int(single_months.group(1)) * 30)
 
-    # Month expressions: "Anfang Januar 2027", "Mitte Februar", "Ende Dezember 2026"
-    m_month = _MONTH_PATTERN.search(low)
-    if m_month:
-        qualifier = (m_month.group(1) or "").lower()
-        month_name = m_month.group(2).lower()
-        year_str = m_month.group(3)
-
-        month_num = _MONTH_NAME_TO_NUM.get(month_name)
-        if month_num is None:
-            return None
-
-        if qualifier in ("anfang", "early"):
-            day_num = 5
-        elif qualifier in ("ende", "late"):
-            day_num = 26
-        else:
-            day_num = 15
-
-        if year_str:
-            year_num = int(year_str)
-        else:
-            year_num = ref_date.year if month_num >= ref_date.month else ref_date.year + 1
-
-        try:
-            target = date(year_num, month_num, day_num)
-        except ValueError:
-            target = date(year_num, month_num, 25)
-
-        delta = (target - ref_date).days
+    # Calendar month / day expressions
+    parsed_date = parse_expected_return_date(normalized, ref_date)
+    if parsed_date is not None:
+        delta = (parsed_date - ref_date).days
         # If date is slightly in the past while player is still listed injured, keep small positive margin
         return max(2, delta) if delta <= 0 else delta
 
@@ -225,6 +326,7 @@ def compute_player_health(
     next_bl_date: date | None = None,
     next_bl_matchday: int | None = None,
     recent_press: list[PressItem] | None = None,
+    last_played_date: date | None = None,
 ) -> PlayerHealth:
     """Compute the complete `PlayerHealth` prognosis block for a single player."""
     days_to_next_bl = max(0, (next_bl_date - ref_date).days) if next_bl_date is not None else 7
@@ -288,9 +390,14 @@ def compute_player_health(
             if item.sentiment != "WARNING":
                 continue
             try:
-                if (ref_date - date.fromisoformat(item.date)).days > 5:
+                item_date = date.fromisoformat(item.date)
+                if (ref_date - item_date).days > 5:
+                    continue
+                if last_played_date is not None and item_date <= last_played_date:
                     continue
             except ValueError:
+                continue
+            if _PAST_OR_RECOVERY_PRESS_RE.search(item.bullet):
                 continue
             if _DOUBTFUL_PRESS_RE.search(item.bullet):
                 estimated_days = 4

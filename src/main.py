@@ -26,7 +26,7 @@ from dotenv import load_dotenv
 import httpx
 
 from src.collectors.context_collector import ContextCollector
-from src.collectors.fotmob_collector import FotMobCollector
+from src.collectors.fotmob_collector import FotMobCollector, apply_position_overrides
 from src.collectors.press_collector import PressBundle, PressCollector
 from src.collectors.schedule_collector import ScheduleCollector
 from src.collectors.stats_collector import StatsCollector
@@ -157,6 +157,8 @@ def merge_fotmob_and_fallback_players(
                 fm.injury_status = fb.injury_status
                 if fb.injury_return and not fm.injury_return:
                     fm.injury_return = fb.injury_return
+                if fb.injury_reported_date and not fm.injury_reported_date:
+                    fm.injury_reported_date = fb.injury_reported_date
             if fb.suspension_status and not fm.suspension_status:
                 fm.suspension_status = fb.suspension_status
             if fm.starts == 0 and fb.starts > 0:
@@ -290,6 +292,9 @@ def run_pipeline(
         all_warnings.extend(fallback_warnings)
 
         raw_players = merge_fotmob_and_fallback_players(fotmob_players, fallback_players)
+        overrides_applied = apply_position_overrides(raw_players)
+        if overrides_applied > 0:
+            logger.info("Positions-Overrides aus data/position_overrides.json angewendet: %d Spieler.", overrides_applied)
 
         # 4. Press & News (Club-based German RSS + short bodies + official club YouTube PK transcripts)
         active_team_shorts = set(schedule.standings.keys()) | {p.team_short for p in raw_players}
@@ -326,11 +331,13 @@ def run_pipeline(
     )
     all_warnings.extend(press_result.warnings)
 
-    # 6. Context & Injuries/Suspensions (FotMob + ESPN + RSS + Gemini detected_absences + manual overrides)
+    # 6. Context & Injuries/Suspensions (FotMob + ESPN + RSS + Gemini + Self-Healing Stale-Injury Filter)
     context_bundle = ContextCollector().collect(
         players=raw_players,
         articles=press_bundle.articles,
         extra_absences=press_result.detected_absences,
+        schedule=schedule,
+        ref_date=now_utc.date(),
     )
 
     # 7. Build per-club TeamInfo briefings (all 18 Bundesliga teams: last_match + German unavailable_players)
@@ -375,6 +382,7 @@ def run_pipeline(
         press_bundle=press_bundle,
         predicted_xi_counts=predicted_xi_counts,
         used_gemini=press_result.used_gemini,
+        discarded_stale_injuries=context_bundle.discarded_stale_injuries,
     )
     return dataset
 
@@ -387,6 +395,7 @@ def _print_diagnostic_summary(
     press_bundle: PressBundle | None = None,
     predicted_xi_counts: Counter[str] | None = None,
     used_gemini: bool = False,
+    discarded_stale_injuries: list[str] | None = None,
 ) -> None:
     saved = json.loads(output_path.read_text(encoding="utf-8"))
     players = saved["players"]
@@ -448,7 +457,8 @@ def _print_diagnostic_summary(
         )
         print(
             f"      Buy-Score: {rec['buy_score']} [{rec['verdict']}] | Startelf: {rec['startelf_probability']}% | "
-            f"Perf-Index: {perf['index_score']} | Luck: {perf['luck_status']}"
+            f"Perf-Index: {perf['index_score']} (Upside: +{perf.get('upside_bonus', 0)} {perf.get('upside_bonus_label') or '-'}) | "
+            f"Luck: {perf['luck_status']}"
         )
         print(f"      Category Scores : {perf['category_scores']}")
         print(f"      Category Weights: {perf.get('category_weights')}")
@@ -589,6 +599,68 @@ def _print_diagnostic_summary(
         print(
             f"      * {isamp['name']} ({isamp['team_short']}): [{h['status']}] fit={h['fit_for_next_bl_match']}, "
             f"days={h['estimated_days_out']} — {h['prognosis_note']}"
+        )
+
+    # Self-Healing Stale-Injury Cleanup summary
+    stale_list = discarded_stale_injuries or []
+    print("\n  Selbstheilungs-Filter (bereinigte / verworfene veraltete Verletzungen):")
+    print(f"    - Bereinigte Meldungen: {len(stale_list)}")
+    for item in stale_list[:8]:
+        print(f"      * {item}")
+
+    # Explicit live sanity check of notable active Bundesliga starters (incl. Michael Olise)
+    notable_targets = (
+        "Michael Olise",
+        "Harry Kane",
+        "Joshua Kimmich",
+        "Dayot Upamecano",
+        "Alphonso Davies",
+        "Luis Díaz",
+        "Nico Schlotterbeck",
+        "Alejandro Grimaldo",
+        "David Raum",
+        "Serhou Guirassy",
+    )
+    by_exact_name = {p["name"]: p for p in players}
+    found_notables = [by_exact_name[n] for n in notable_targets if n in by_exact_name]
+    if found_notables:
+        print("\n  Plausibilitäts-Check bekannter Stammspieler:")
+        for np in found_notables:
+            nh = np.get("health") or {}
+            npf = np["performance"]
+            npr = np.get("prediction") or {}
+            ub = npf.get("upside_bonus", 0)
+            ulbl = f" (+{ub} {npf.get('upside_bonus_label')})" if ub >= 2 else (f" (+{ub})" if ub > 0 else "")
+            print(
+                f"    - {np['name']:<20} ({np['team_short']}/{np['position']:<3}) | "
+                f"Health: {nh.get('status', '?'):<9} (Fit={nh.get('fit_for_next_bl_match', '?')}) | "
+                f"Startelf: {np['recommendation']['startelf_probability']:>2}% | "
+                f"Index: {npf['index_score']:>3}{ulbl:<24} | "
+                f"Prognose: {npr.get('expected_points', '-')} Pkt."
+            )
+
+    # Top examples of the new asymmetric upside_bonus across positions
+    bonus_players = [p for p in active if (p["performance"].get("upside_bonus") or 0) >= 2]
+    top_bonus = sorted(
+        bonus_players,
+        key=lambda p: (
+            -(p["performance"].get("upside_bonus") or 0),
+            -p["performance"]["index_score"],
+            p["name"],
+        ),
+    )[:8]
+    pos_counts = Counter(p["position"] for p in players)
+    print(
+        f"\n  Kickbase-Positionen & Upside-Bonus (GK={pos_counts['GK']}, DEF={pos_counts['DEF']}, "
+        f"MID={pos_counts['MID']}, FWD={pos_counts['FWD']}):"
+    )
+    print(f"    - Spieler mit aktivem Upside-Bonus (>= +2): {len(bonus_players)}/{active_count} aktive Spieler")
+    for bp in top_bonus:
+        bpf = bp["performance"]
+        print(
+            f"      * {bp['name']:<22} ({bp['team_short']}/{bp['position']:<3}) | "
+            f"Index {bpf['index_score']:>3} | +{bpf['upside_bonus']} {bpf['upside_bonus_label']} | "
+            f"T={bpf['goals_actual']}, A={bpf['assists_actual']}, xG={bpf['xg']:.2f}, xA={bpf['xa']:.2f}"
         )
 
     # Top-10 Kickbase Matchday Points Predictions

@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 from datetime import date
+import json
+from pathlib import Path
 
 from src.collectors.context_collector import ContextBundle, ManualOverrides
-from src.collectors.fotmob_collector import parse_fotmob_player_page_data
+from src.collectors.fotmob_collector import (
+    apply_position_overrides,
+    load_position_overrides,
+    map_fotmob_detail_position,
+    parse_fotmob_player_page_data,
+)
 from src.collectors.schedule_collector import compute_opponent_difficulty
 from src.models import (
     CategoryScores,
@@ -30,6 +37,7 @@ from src.processors.scoring_engine import (
     ScoringEngine,
     combine_category_scores,
     compute_luck_status,
+    compute_upside_bonus,
     compute_verdict,
     compute_weighted_category_index,
 )
@@ -93,7 +101,7 @@ def _make_base_schedule() -> ScheduleBundle:
 
 def test_position_specific_weights_and_null_redistribution() -> None:
     # 1. Explicit striker proof from specification:
-    # FW: shooting 45%, possession 22%, passing 20%, discipline 8%, defending 5%
+    # FWD: shooting 45%, possession 22%, passing 20%, discipline 8%, defending 5%
     # 90*0.45 + 32*0.22 + 33*0.20 + 82*0.08 + 21*0.05 = 40.5 + 7.04 + 6.60 + 6.56 + 1.05 = 61.75 -> 62
     striker_scores = CategoryScores(
         shooting=90,
@@ -102,16 +110,16 @@ def test_position_specific_weights_and_null_redistribution() -> None:
         possession=32,
         discipline=82,
     )
-    fw_idx, fw_weights = compute_weighted_category_index(striker_scores, "FW")
-    assert fw_idx == 62
-    assert fw_weights == CategoryWeights(
+    fwd_idx, fwd_weights = compute_weighted_category_index(striker_scores, "FWD")
+    assert fwd_idx == 62
+    assert fwd_weights == CategoryWeights(
         shooting=45,
         passing=20,
         possession=22,
         defending=5,
         discipline=8,
     )
-    assert sum(fw_weights.model_dump().values()) == 100
+    assert sum(fwd_weights.model_dump().values()) == 100
 
     # Same scores weighted as DEF (defending 45%, passing 25%, possession 15%, discipline 10%, shooting 5%):
     # 21*0.45 + 33*0.25 + 32*0.15 + 82*0.10 + 90*0.05 = 9.45 + 8.25 + 4.80 + 8.20 + 4.50 = 35.2 -> 35
@@ -124,13 +132,13 @@ def test_position_specific_weights_and_null_redistribution() -> None:
         defending=45,
         discipline=10,
     )
-    assert def_idx < fw_idx
+    assert def_idx < fwd_idx
 
-    # MF weights: passing 35%, possession 25%, shooting 18%, defending 15%, discipline 7%
-    mf_idx, mf_weights = compute_weighted_category_index(striker_scores, "MF")
+    # MID weights: passing 35%, possession 25%, shooting 18%, defending 15%, discipline 7%
+    mid_idx, mid_weights = compute_weighted_category_index(striker_scores, "MID")
     # 33*0.35 + 32*0.25 + 90*0.18 + 21*0.15 + 82*0.07 = 11.55 + 8.0 + 16.2 + 3.15 + 5.74 = 44.64 -> 45
-    assert mf_idx == 45
-    assert mf_weights == CategoryWeights(
+    assert mid_idx == 45
+    assert mid_weights == CategoryWeights(
         shooting=18,
         passing=35,
         possession=25,
@@ -139,16 +147,16 @@ def test_position_specific_weights_and_null_redistribution() -> None:
     )
 
     # 2. Missing (`None`) category rescaled proportionally to 100% (never treated as 0!):
-    # FW without defending (base sum = 0.95):
+    # FWD without defending (base sum = 0.95):
     # (90*0.45 + 32*0.22 + 33*0.20 + 82*0.08) / 0.95 = 60.70 / 0.95 = 63.89 -> 64
-    fw_no_def = CategoryScores(
+    fwd_no_def = CategoryScores(
         shooting=90,
         defending=None,
         passing=33,
         possession=32,
         discipline=82,
     )
-    no_def_idx, no_def_weights = compute_weighted_category_index(fw_no_def, "FW")
+    no_def_idx, no_def_weights = compute_weighted_category_index(fwd_no_def, "FWD")
     assert no_def_idx == 64
     assert no_def_weights.defending == 0
     assert sum(no_def_weights.model_dump().values()) == 100
@@ -168,10 +176,129 @@ def test_position_specific_weights_and_null_redistribution() -> None:
     )
 
     # 4. All categories None -> index 0 and all weights 0
-    empty_idx, empty_weights = compute_weighted_category_index(CategoryScores(), "MF")
+    empty_idx, empty_weights = compute_weighted_category_index(CategoryScores(), "MID")
     assert empty_idx == 0
     assert empty_weights == CategoryWeights()
-    assert combine_category_scores(CategoryScores(), "MF") == 0
+    assert combine_category_scores(CategoryScores(), "MID") == 0
+
+
+def test_asymmetric_upside_bonus_rewards_offensive_def_without_penalizing_classic_def() -> None:
+    # 1. Offensive wing-back DEF (e.g. Grimaldo profile) -> strong positive bonus (up to +12)
+    off_def_scores = CategoryScores(shooting=88, passing=90, possession=76, defending=70, discipline=80)
+    exact_off, bonus_off, label_off = compute_upside_bonus(
+        category_scores=off_def_scores,
+        position="DEF",
+        goals=5,
+        xg=4.2,
+        assists=5,
+        xa=4.8,
+        minutes_played_season=1080,  # 12 * 90 -> scorer/90 ~ 0.79 -> full +6 scorer + ~4.2 shooting + ~1.6 passing -> ~11.8 -> +12
+    )
+    assert exact_off >= 10.0
+    assert bonus_off == 12
+    assert label_off == "Offensiv-Bonus"
+
+    # 2. Classic stay-at-home CB (strong defending, very low shooting/scorer output) -> EXACTLY 0, NEVER negative!
+    classic_def_scores = CategoryScores(shooting=18, passing=72, possession=58, defending=90, discipline=85)
+    exact_classic, bonus_classic, label_classic = compute_upside_bonus(
+        category_scores=classic_def_scores,
+        position="DEF",
+        goals=0,
+        xg=0.3,
+        assists=0,
+        xa=0.1,
+        minutes_played_season=1080,
+    )
+    assert exact_classic == 0.0
+    assert bonus_classic == 0
+    assert label_classic is None
+
+    # 3. MID cap (+8), FWD cap (+6), GK cap (+4)
+    _, mid_bonus, mid_label = compute_upside_bonus(
+        category_scores=CategoryScores(shooting=95, passing=85, possession=80, defending=60, discipline=85),
+        position="MID",
+        goals=9,
+        xg=8.0,
+        assists=7,
+        xa=6.5,
+        minutes_played_season=1080,
+    )
+    assert mid_bonus == 8
+    assert mid_label == "Scorer-Bonus"
+
+    _, mid_def_bonus, mid_def_label = compute_upside_bonus(
+        category_scores=CategoryScores(shooting=45, passing=80, possession=75, defending=95, discipline=85),
+        position="MID",
+        goals=0,
+        xg=0.4,
+        assists=1,
+        xa=1.0,
+        minutes_played_season=1080,
+    )
+    assert mid_def_bonus >= 3
+    assert mid_def_label == "Rohpunkte-Bonus"
+
+    _, fwd_bonus, fwd_label = compute_upside_bonus(
+        category_scores=CategoryScores(shooting=90, passing=98, possession=82, defending=98, discipline=80),
+        position="FWD",
+        goals=10,
+        xg=9.0,
+        assists=6,
+        xa=5.0,
+        minutes_played_season=1080,
+    )
+    assert fwd_bonus == 6
+    assert fwd_label == "Vorbereiter-Bonus"
+
+    _, gk_bonus, gk_label = compute_upside_bonus(
+        category_scores=CategoryScores(shooting=None, passing=95, possession=None, defending=85, discipline=90),
+        position="GK",
+        minutes_played_season=1080,
+    )
+    assert gk_bonus >= 3
+    assert gk_label == "Spieleröffnungs-Bonus"
+
+    # Low-minute (< 270 min) damping prevents 20-min cameo explosion
+    _, cameo_bonus, _ = compute_upside_bonus(
+        category_scores=CategoryScores(shooting=55, passing=60, possession=55, defending=60, discipline=85),
+        position="DEF",
+        goals=1,
+        xg=0.6,
+        assists=0,
+        xa=0.1,
+        minutes_played_season=25,
+    )
+    assert cameo_bonus == 0
+
+
+def test_fotmob_detail_position_mapping_and_position_overrides(tmp_path: Path) -> None:
+    assert map_fotmob_detail_position("GK") == "GK"
+    for def_label in ("CB", "LB", "RB", "LWB", "RWB", "Defender", "Center-Back", "Left Wing-Back"):
+        assert map_fotmob_detail_position(def_label) == "DEF", def_label
+    for mid_label in ("CDM", "CM", "CAM", "LM", "RM", "Midfielder", "Defensive Midfielder", "Attacking Midfielder"):
+        assert map_fotmob_detail_position(mid_label) == "MID", mid_label
+    for fwd_label in ("ST", "CF", "LW", "RW", "Attacker", "Forward", "Right Winger", "Striker"):
+        assert map_fotmob_detail_position(fwd_label) == "FWD", fwd_label
+
+    override_file = tmp_path / "position_overrides.json"
+    override_file.write_text(json.dumps({"Michael Olise": "MID"}), encoding="utf-8")
+    overrides = load_position_overrides(override_file)
+
+    olise = RawPlayerStats(name="Michael Olise", team="FC Bayern München", team_short="FCB", position="FWD")
+    applied = apply_position_overrides([olise], overrides=overrides)
+    assert applied == 1
+    assert olise.position == "MID"
+    assert olise.position_overridden is True
+
+    # Even if FotMob player page reports Right Winger, explicit override stays MID!
+    parse_fotmob_player_page_data(
+        {
+            "positionDescription": {"primaryPosition": {"label": "Right Winger"}},
+            "mainLeague": {"leagueId": 54},
+        },
+        olise,
+    )
+    assert olise.position == "MID"
 
 
 def test_luck_status_and_verdict_boundaries() -> None:
@@ -206,7 +333,7 @@ def test_cohort_scoring_and_low_minute_damping() -> None:
             name=name,
             team="Bayer 04 Leverkusen",
             team_short="B04",
-            position="FW",
+            position="FWD",
             games=max(1, mins // 80) if mins > 0 else 0,
             starts=max(1, mins // 85) if mins >= 90 else 0,
             minutes=mins,
@@ -242,7 +369,7 @@ def test_cohort_scoring_and_low_minute_damping() -> None:
     avg_fw = _make_fw("Solider Stürmer", 900, 4, 4.0, 22, 180)
     weak_fw = _make_fw("Schwacher Stürmer", 720, 1, 1.2, 8, 90)
     cameo_fw = _make_fw("Joker Stürmer", 45, 1, 0.5, 3, 20)  # < 180 min -> dampened!
-    zero_fw = RawPlayerStats(name="Bank Stürmer", team="Bayer 04 Leverkusen", team_short="B04", position="FW", games=0, minutes=0, performance_source="fotmob")
+    zero_fw = RawPlayerStats(name="Bank Stürmer", team="Bayer 04 Leverkusen", team_short="B04", position="FWD", games=0, minutes=0, performance_source="fotmob")
 
     scored = engine.score_players([star_fw, avg_fw, weak_fw, cameo_fw, zero_fw], schedule, context, {}, None)
     by_name = {p.name: p for p in scored}
@@ -308,7 +435,7 @@ def test_fotmob_ssr_parser_maps_live_fields_and_keeps_missing_null() -> None:
         },
     }
 
-    rec = RawPlayerStats(name="Test Spieler", team="FC Bayern München", team_short="FCB", position="MF")
+    rec = RawPlayerStats(name="Test Spieler", team="FC Bayern München", team_short="FCB", position="MID")
     ok = parse_fotmob_player_page_data(sample_page_data, rec)
     assert ok is True
     assert rec.performance_source == "fotmob"
@@ -334,7 +461,7 @@ def test_rest_bonus_and_warning_press_affect_buy_score() -> None:
         name="Florian Wirtz",
         team="Bayer 04 Leverkusen",
         team_short="B04",
-        position="MF",
+        position="MID",
         games=14,
         starts=13,
         minutes=1170,

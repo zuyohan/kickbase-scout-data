@@ -24,7 +24,7 @@ def _valid_v2_payload() -> dict:
                 "short_name": "M. Olise",
                 "team": "FC Bayern München",
                 "team_short": "FCB",
-                "position": "MF",
+                "position": "MID",
                 "recommendation": {
                     "buy_score": 86,
                     "verdict": "BUY",
@@ -50,6 +50,8 @@ def _valid_v2_payload() -> dict:
                 },
                 "performance": {
                     "index_score": 88,
+                    "upside_bonus": 6,
+                    "upside_bonus_label": "Scorer-Bonus",
                     "data_source": "fotmob",
                     "minutes_played_season": 1120,
                     "matches_played_season": 14,
@@ -180,6 +182,9 @@ def test_valid_v2_dataset_passes_strict_validation() -> None:
     assert dataset.meta.schema_version == "2.0"
     p = dataset.players[0]
     assert p.performance.data_source == "fotmob"
+    assert p.position == "MID"
+    assert p.performance.upside_bonus == 6
+    assert p.performance.upside_bonus_label == "Scorer-Bonus"
     assert not hasattr(p.performance.category_scores, "physical")
     assert not hasattr(p.performance.details, "physical")
     assert p.performance.category_weights.passing == 35
@@ -226,7 +231,19 @@ def test_invalid_enums_nan_and_out_of_range_are_rejected() -> None:
     with pytest.raises(ValidationError):
         PlayersDataset.model_validate(bad_nan)
 
-    bad_pos = _valid_v2_payload()
-    bad_pos["players"][0]["position"] = "FWD"
-    with pytest.raises(ValidationError):
-        PlayersDataset.model_validate(bad_pos)
+    for valid_pos in ("GK", "DEF", "MID", "FWD"):
+        ok_payload = _valid_v2_payload()
+        ok_payload["players"][0]["position"] = valid_pos
+        assert PlayersDataset.model_validate(ok_payload).players[0].position == valid_pos
+
+    for legacy_or_bad_pos in ("MF", "FW", "STR"):
+        bad_pos = _valid_v2_payload()
+        bad_pos["players"][0]["position"] = legacy_or_bad_pos
+        with pytest.raises(ValidationError):
+            PlayersDataset.model_validate(bad_pos)
+
+    for bad_bonus in (-1, 13):
+        bad_upside = _valid_v2_payload()
+        bad_upside["players"][0]["performance"]["upside_bonus"] = bad_bonus
+        with pytest.raises(ValidationError):
+            PlayersDataset.model_validate(bad_upside)

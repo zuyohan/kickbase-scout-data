@@ -49,18 +49,18 @@ def _map_understat_position(raw_pos: str) -> Position:
             return "GK"
         if tok.startswith("D") and tok != "DMC":
             return "DEF"
-        if tok in {"F", "FW", "S"} and tok != "SUB":
-            return "FW"
+        if tok in {"F", "FW", "FWD", "S"} and tok != "SUB":
+            return "FWD"
         if tok in {"AML", "AMR"}:
-            return "FW"
+            return "FWD"
         if tok.startswith("M") or tok in {"AMC", "DMC"}:
-            return "MF"
-    return "MF"
+            return "MID"
+    return "MID"
 
 
 def _map_espn_position(pos_obj: dict[str, Any] | None) -> Position:
     if not isinstance(pos_obj, dict):
-        return "MF"
+        return "MID"
     abbr = str(pos_obj.get("abbreviation") or "").upper()
     name = str(pos_obj.get("name") or "").lower()
     if abbr == "G" or "goalkeeper" in name:
@@ -68,8 +68,8 @@ def _map_espn_position(pos_obj: dict[str, Any] | None) -> Position:
     if abbr == "D" or "defender" in name:
         return "DEF"
     if abbr == "F" or "forward" in name or "striker" in name:
-        return "FW"
-    return "MF"
+        return "FWD"
+    return "MID"
 
 
 def _parse_clock_minute(display_value: str | None) -> int | None:
@@ -449,13 +449,25 @@ class StatsCollector:
 
                 inj_status: str | None = None
                 inj_return: str | None = None
+                inj_reported_date: str | None = None
                 injuries = ath.get("injuries") or []
                 if isinstance(injuries, list) and injuries:
                     inj0 = injuries[0]
                     if isinstance(inj0, dict):
-                        inj_status = str(inj0.get("status") or inj0.get("shortComment") or "Verletzt")
-                        details_obj = inj0.get("details") or {}
-                        inj_return = str(details_obj.get("returnDate") or "Unbekannt")
+                        raw_espn_status = str(inj0.get("status") or inj0.get("shortComment") or "").strip()
+                        if raw_espn_status and raw_espn_status.lower() not in {
+                            "active",
+                            "healthy",
+                            "fit",
+                            "available",
+                        }:
+                            inj_status = raw_espn_status
+                            details_obj = inj0.get("details") or {}
+                            ret_cand = str(details_obj.get("returnDate") or "").strip()
+                            inj_return = ret_cand or "Unbekannt"
+                            raw_inj_dt = str(inj0.get("date") or "").strip()[:10]
+                            if re.match(r"^\d{4}-\d{2}-\d{2}$", raw_inj_dt):
+                                inj_reported_date = raw_inj_dt
 
                 record = RawPlayerStats(
                     name=name,
@@ -479,6 +491,7 @@ class StatsCollector:
                     fouls_suffered=fouls_suffered,
                     injury_status=inj_status,
                     injury_return=inj_return,
+                    injury_reported_date=inj_reported_date,
                     data_source="espn",
                     performance_source="fallback",
                     performance_details=details,

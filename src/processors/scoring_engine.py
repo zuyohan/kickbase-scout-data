@@ -190,17 +190,13 @@ def _percentile_z_score(
     return blended if higher_is_better else (100.0 - blended)
 
 
-def compute_weighted_category_index(
+def _compute_weighted_category_index_exact(
     category_scores: CategoryScores,
     position: Position,
-) -> tuple[int, CategoryWeights]:
+) -> tuple[float, CategoryWeights]:
     """
-    Position-dependent weighted combination across the 5 active categories (`shooting`, `passing`,
+    Internal float-precision weighted combination across the 5 active categories (`shooting`, `passing`,
     `possession`, `defending`, `discipline`).
-    - Categories with `None` score or `0.0` position weight are excluded (never treated as 0).
-    - Remaining active weights are proportionally rescaled to sum to exactly 100 %.
-    - Returns `(index_score, category_weights)` where `category_weights` holds integer percentages
-      summing to 100 (or all 0 if no scored categories are available).
     """
     base_weights = POSITION_CATEGORY_WEIGHTS[position]
     score_map = category_scores.model_dump()
@@ -213,11 +209,10 @@ def compute_weighted_category_index(
             active[cat_name] = (float(val), base_w)
 
     if not active:
-        return 0, CategoryWeights()
+        return 0.0, CategoryWeights()
 
     total_base_weight = sum(w for _, w in active.values())
     weighted_sum = sum(score * (w / total_base_weight) for score, w in active.values())
-    index_score = _clamp_int(weighted_sum, 0, 100)
 
     # Convert effective weights to exact integer percentages summing to 100 (Largest Remainder Method)
     exact_pcts = {cat: (w / total_base_weight) * 100.0 for cat, (_, w) in active.items()}
@@ -235,7 +230,93 @@ def compute_weighted_category_index(
         for cat in ranked[:remainder]:
             int_weights[cat] += 1
 
-    return index_score, CategoryWeights(**int_weights)
+    return _clamp(weighted_sum, 0.0, 100.0), CategoryWeights(**int_weights)
+
+
+def compute_weighted_category_index(
+    category_scores: CategoryScores,
+    position: Position,
+) -> tuple[int, CategoryWeights]:
+    """
+    Position-dependent weighted combination across the 5 active categories (`shooting`, `passing`,
+    `possession`, `defending`, `discipline`).
+    - Categories with `None` score or `0.0` position weight are excluded (never treated as 0).
+    - Remaining active weights are proportionally rescaled to sum to exactly 100 %.
+    - Returns `(index_score, category_weights)` where `category_weights` holds integer percentages
+      summing to 100 (or all 0 if no scored categories are available).
+    """
+    weighted_float, weights = _compute_weighted_category_index_exact(category_scores, position)
+    return _clamp_int(weighted_float, 0, 100), weights
+
+
+def compute_upside_bonus(
+    category_scores: CategoryScores,
+    position: Position,
+    goals: int = 0,
+    xg: float = 0.0,
+    assists: int = 0,
+    xa: float = 0.0,
+    minutes_played_season: int = 0,
+) -> tuple[float, int, str | None]:
+    """
+    Asymmetric, strictly non-negative (`>= 0`) upside / scorer bonus added on top of the
+    position-weighted base index. Classic specialists receive 0 (never a penalty).
+
+    Returns `(upside_exact_float, upside_bonus_int, upside_bonus_label)`.
+    """
+    if minutes_played_season <= 0:
+        return 0.0, 0, None
+
+    mins_90 = max(1.0, minutes_played_season / 90.0)
+    sample_damp = 1.0 if minutes_played_season >= 270 else _clamp(minutes_played_season / 270.0, 0.0, 1.0)
+    raw_scorer_per_90 = ((goals * 0.55 + xg * 0.45) + (assists * 0.55 + xa * 0.45)) / mins_90
+    scorer_per_90 = raw_scorer_per_90 * sample_damp
+
+    sh = category_scores.shooting
+    pa = category_scores.passing
+    df = category_scores.defending
+
+    upside_exact = 0.0
+    label: str | None = None
+
+    if position == "DEF":
+        total = 0.0
+        if sh is not None and sh > 60:
+            total += min(6.0, ((sh - 60.0) / 40.0) * 6.0)
+        if scorer_per_90 > 0.15:
+            total += min(6.0, (scorer_per_90 - 0.15) * 18.0)
+        if pa is not None and pa > 78:
+            total += min(3.0, ((pa - 78.0) / 22.0) * 3.0)
+        upside_exact = min(12.0, max(0.0, total))
+        label = "Offensiv-Bonus"
+    elif position == "MID":
+        off_part = 0.0
+        def_part = 0.0
+        if sh is not None and sh > 68:
+            off_part += min(5.0, ((sh - 68.0) / 32.0) * 5.0)
+        if scorer_per_90 > 0.35:
+            off_part += min(4.0, (scorer_per_90 - 0.35) * 10.0)
+        if df is not None and df > 75:
+            def_part += min(4.0, ((df - 75.0) / 25.0) * 4.0)
+        upside_exact = min(8.0, max(0.0, off_part + def_part))
+        label = "Rohpunkte-Bonus" if def_part > off_part else "Scorer-Bonus"
+    elif position == "FWD":
+        pass_part = 0.0
+        def_part = 0.0
+        if pa is not None and pa > 70:
+            pass_part += min(4.0, ((pa - 70.0) / 30.0) * 4.0)
+        if df is not None and df > 65:
+            def_part += min(3.0, ((df - 65.0) / 35.0) * 3.0)
+        upside_exact = min(6.0, max(0.0, pass_part + def_part))
+        label = "Rohpunkte-Bonus" if def_part > pass_part else "Vorbereiter-Bonus"
+    elif position == "GK":
+        if pa is not None and pa > 75:
+            upside_exact = min(4.0, max(0.0, ((pa - 75.0) / 25.0) * 4.0))
+        label = "Spieleröffnungs-Bonus"
+
+    upside_int = int(round(upside_exact))
+    final_label = label if upside_int >= 2 else None
+    return upside_exact, upside_int, final_label
 
 
 def combine_category_scores(
@@ -491,7 +572,7 @@ class ScoringEngine:
         category score is a true position-relative 0..100 percentile/Z-score without variance compression.
         """
         result: dict[Position, dict[str, list[float]]] = {}
-        for pos in ("GK", "DEF", "MF", "FW"):
+        for pos in ("GK", "DEF", "MID", "FWD"):
             pos_players = [p for p in raw_players if p.position == pos and p.minutes > 0]
             bench_180 = [p for p in pos_players if p.minutes >= 180]
             bench_90 = [p for p in pos_players if p.minutes >= 90]
@@ -514,12 +595,12 @@ class ScoringEngine:
         raw_players: list[RawPlayerStats],
     ) -> dict[Position, dict[str, list[list[float]]]]:
         """
-        For each position (`GK`, `DEF`, `MF`, `FW`) and each of the 5 categories,
+        For each position (`GK`, `DEF`, `MID`, `FWD`) and each of the 5 categories,
         collect live per-90 / rate value lists across active players of that position.
         """
         distributions: dict[Position, dict[str, list[list[float]]]] = {}
 
-        for pos in ("GK", "DEF", "MF", "FW"):
+        for pos in ("GK", "DEF", "MID", "FWD"):
             pos_players = [p for p in raw_players if p.position == pos and p.minutes > 0]
             # Prefer players with >= 180 minutes (or >= 90) so short cameos never skew cohort stats
             bench_180 = [p for p in pos_players if p.minutes >= 180]
@@ -637,12 +718,19 @@ class ScoringEngine:
         )
 
         # A1. Structured injury, suspension & fitness prognosis (`health`)
+        last_played_dates = [
+            date.fromisoformat(app.date)
+            for app in raw.recent_appearances
+            if app.minutes_played > 0 and len(app.date) == 10
+        ]
+        last_played_date = max(last_played_dates) if last_played_dates else None
         health = compute_player_health(
             own_absence=own_absence,
             ref_date=ref_date,
             next_bl_date=next_bl_date,
             next_bl_matchday=next_bl_matchday,
             recent_press=press_items,
+            last_played_date=last_played_date,
         )
 
         # A. Workload, rotation & Schonungs-Bonus
@@ -968,6 +1056,8 @@ class ScoringEngine:
         if minutes <= 0 or matches <= 0:
             return Performance(
                 index_score=0,
+                upside_bonus=0,
+                upside_bonus_label=None,
                 data_source=raw.performance_source,
                 minutes_played_season=0,
                 matches_played_season=0,
@@ -1010,7 +1100,17 @@ class ScoringEngine:
             cat_results[cat_name] = _clamp_int(damped, 0, 100)
 
         category_scores = CategoryScores(**cat_results)
-        index_score, category_weights = compute_weighted_category_index(category_scores, raw.position)
+        base_index_float, category_weights = _compute_weighted_category_index_exact(category_scores, raw.position)
+        upside_exact, upside_bonus, upside_bonus_label = compute_upside_bonus(
+            category_scores=category_scores,
+            position=raw.position,
+            goals=goals_actual,
+            xg=xg_val,
+            assists=assists_actual,
+            xa=xa_val,
+            minutes_played_season=minutes,
+        )
+        index_score = min(100, _clamp_int(base_index_float + upside_exact, 0, 100))
 
         # Infer set-piece taker from overrides or live crossing/chance-creation rates
         chances_p90 = _p90(details.passing.chances_created, mins_90) or 0.0
@@ -1036,6 +1136,8 @@ class ScoringEngine:
 
         return Performance(
             index_score=index_score,
+            upside_bonus=upside_bonus,
+            upside_bonus_label=upside_bonus_label,
             data_source=raw.performance_source,
             minutes_played_season=minutes,
             matches_played_season=matches,

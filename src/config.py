@@ -11,6 +11,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PUBLIC_DIR = PROJECT_ROOT / "public"
 PUBLIC_OUTPUT_PATH = PUBLIC_DIR / "players_data.json"
 MANUAL_OVERRIDES_PATH = PROJECT_ROOT / "data" / "manual_overrides.json"
+POSITION_OVERRIDES_PATH = PROJECT_ROOT / "data" / "position_overrides.json"
 
 SCHEMA_VERSION = "2.0"
 
@@ -47,14 +48,14 @@ SCORING_WEIGHTS = {
 
 # Position-specific weights across the 5 active FotMob performance categories (sum = 100%)
 POSITION_CATEGORY_WEIGHTS: dict[str, dict[str, float]] = {
-    "FW": {
+    "FWD": {
         "shooting": 0.45,
         "possession": 0.22,
         "passing": 0.20,
         "discipline": 0.08,
         "defending": 0.05,
     },
-    "MF": {
+    "MID": {
         "passing": 0.35,
         "possession": 0.25,
         "shooting": 0.18,

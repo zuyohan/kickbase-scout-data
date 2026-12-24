@@ -6,21 +6,26 @@ import json
 from datetime import date
 
 from src.collectors.context_collector import ContextBundle, ContextCollector, ManualOverrides
-from src.collectors.fotmob_collector import parse_fotmob_match_preview_lineup
+from src.collectors.fotmob_collector import parse_fotmob_match_preview_lineup, parse_fotmob_player_page_data
 from src.collectors.press_collector import detect_mentioned_clubs, group_articles_by_team
 from src.models import (
     DefendingDetails,
     DisciplineDetails,
+    InjuryEntry,
     NewsArticle,
     PassingDetails,
     PerformanceDetails,
     PlayerAppearance,
     PossessionDetails,
     RawPlayerStats,
+    ScheduleBundle,
     ShootingDetails,
+    TeamFixture,
     TeamInfo,
+    TeamStanding,
     TeamUnavailablePlayer,
 )
+from src.processors.injury_prognosis import is_return_date_expired
 from src.processors.press_analyzer import PressAnalyzer, parse_gemini_club_response
 from src.processors.scoring_engine import ScoringEngine
 from src.processors.team_briefings import build_teams_briefings
@@ -77,7 +82,7 @@ def _make_strong_starter(name: str = "Florian Wirtz", predicted_xi: str = "UNKNO
         name=name,
         team="Bayer 04 Leverkusen",
         team_short="B04",
-        position="MF",
+        position="MID",
         games=14,
         starts=11,
         minutes=1050,
@@ -118,7 +123,7 @@ def test_scoring_own_absence_suspended_and_injured_overrides_recommendation() ->
             unavailable_players=[
                 TeamUnavailablePlayer(
                     name="Florian Wirtz",
-                    position="MF",
+                    position="MID",
                     type="SUSPENDED",
                     reason="Gelbsperre",
                     expected_return="Nächstes Spiel",
@@ -140,7 +145,7 @@ def test_scoring_own_absence_suspended_and_injured_overrides_recommendation() ->
             unavailable_players=[
                 TeamUnavailablePlayer(
                     name="Florian Wirtz",
-                    position="MF",
+                    position="MID",
                     type="INJURED",
                     reason="Muskelverletzung",
                     expected_return="Mitte Januar 2027",
@@ -178,9 +183,9 @@ def test_scoring_predicted_xi_starter_and_bench_adjustments() -> None:
 
 
 def test_fotmob_match_preview_extracts_suspensions_and_predicted_xi() -> None:
-    p_start = RawPlayerStats(name="Harry Kane", team="FC Bayern München", team_short="FCB", position="FW", fotmob_id=101)
-    p_bench = RawPlayerStats(name="Thomas Müller", team="FC Bayern München", team_short="FCB", position="MF", fotmob_id=102)
-    p_susp = RawPlayerStats(name="Angelo Stiller", team="VfB Stuttgart", team_short="VFB", position="MF", fotmob_id=201)
+    p_start = RawPlayerStats(name="Harry Kane", team="FC Bayern München", team_short="FCB", position="FWD", fotmob_id=101)
+    p_bench = RawPlayerStats(name="Thomas Müller", team="FC Bayern München", team_short="FCB", position="MID", fotmob_id=102)
+    p_susp = RawPlayerStats(name="Angelo Stiller", team="VfB Stuttgart", team_short="VFB", position="MID", fotmob_id=201)
     p_inj = RawPlayerStats(name="Jeff Chabot", team="VfB Stuttgart", team_short="VFB", position="DEF", fotmob_id=202)
 
     by_id = {p.fotmob_id: p for p in (p_start, p_bench, p_susp, p_inj) if p.fotmob_id}
@@ -212,7 +217,9 @@ def test_fotmob_match_preview_extracts_suspensions_and_predicted_xi() -> None:
         }
     }
 
-    susp_c, start_c, bench_c = parse_fotmob_match_preview_lineup(preview_props, by_id, by_key)
+    susp_c, start_c, bench_c = parse_fotmob_match_preview_lineup(
+        preview_props, by_id, by_key, ref_date=date(2026, 12, 23)
+    )
     assert (susp_c, start_c, bench_c) == (1, 1, 1)
     assert p_start.predicted_xi_status == "STARTER"
     assert p_bench.predicted_xi_status == "BENCH"
@@ -223,8 +230,8 @@ def test_fotmob_match_preview_extracts_suspensions_and_predicted_xi() -> None:
 
 def test_press_analyzer_club_fallback_and_ambiguous_word_guard() -> None:
     players = [
-        RawPlayerStats(name="Florian Wirtz", team="Bayer 04 Leverkusen", team_short="B04", position="MF"),
-        RawPlayerStats(name="Harry Kane", team="FC Bayern München", team_short="FCB", position="FW"),
+        RawPlayerStats(name="Florian Wirtz", team="Bayer 04 Leverkusen", team_short="B04", position="MID"),
+        RawPlayerStats(name="Harry Kane", team="FC Bayern München", team_short="FCB", position="FWD"),
         RawPlayerStats(name="Niklas Stark", team="SV Werder Bremen", team_short="SVW", position="DEF"),
     ]
     articles = [
@@ -272,9 +279,9 @@ def test_press_analyzer_club_fallback_and_ambiguous_word_guard() -> None:
 
 def test_parse_gemini_club_response_and_merge_absences_into_teams() -> None:
     club_players = [
-        RawPlayerStats(name="Jamal Musiala", team="FC Bayern München", team_short="FCB", position="MF"),
-        RawPlayerStats(name="Serge Gnabry", team="FC Bayern München", team_short="FCB", position="MF"),
-        RawPlayerStats(name="Joshua Kimmich", team="FC Bayern München", team_short="FCB", position="MF"),
+        RawPlayerStats(name="Jamal Musiala", team="FC Bayern München", team_short="FCB", position="MID"),
+        RawPlayerStats(name="Serge Gnabry", team="FC Bayern München", team_short="FCB", position="MID"),
+        RawPlayerStats(name="Joshua Kimmich", team="FC Bayern München", team_short="FCB", position="MID"),
     ]
     mock_gemini_json = json.dumps(
         {
@@ -319,7 +326,12 @@ def test_parse_gemini_club_response_and_merge_absences_into_teams() -> None:
 
     # Merge detected_absences via ContextCollector -> populates both teams AND competitor context
     schedule = _make_base_schedule()
-    ctx = ContextCollector().collect(players=club_players, articles=[], extra_absences=absences)
+    ctx = ContextCollector().collect(
+        players=club_players,
+        articles=[],
+        extra_absences=absences,
+        ref_date=date(2026, 12, 23),
+    )
     teams = build_teams_briefings(schedule=schedule, context=ctx, raw_players=club_players)
 
     fcb_unavail = teams["FC Bayern München"].unavailable_players
@@ -337,3 +349,204 @@ def test_parse_gemini_club_response_and_merge_absences_into_teams() -> None:
     # Musiala sees both midfield teammates in injured_competitors
     comp_names = {c.name for c in ctx.injured_competitors_by_player_key.get(musiala_key, [])}
     assert comp_names == {"Serge Gnabry", "Joshua Kimmich"}
+
+
+def test_stale_injury_self_healing_last_match_crosscheck_and_rss_guards() -> None:
+    ref = date(2026, 12, 24)
+    schedule = ScheduleBundle(
+        season=2026,
+        current_matchday=15,
+        standings={
+            "FCB": TeamStanding("FC Bayern München", "FCB", 14, 34, 40, 12, 28, 1, 5.4),
+            "B04": TeamStanding("Bayer 04 Leverkusen", "B04", 14, 31, 32, 15, 17, 2, 5.1),
+        },
+        last_match_by_team={
+            "FCB": TeamFixture(
+                date="2026-12-18",
+                datetime_utc="2026-12-18T19:30:00Z",
+                competition="Bundesliga",
+                team_short="FCB",
+                opponent="SV Werder Bremen",
+                opponent_short="SVW",
+                is_home=True,
+                is_finished=True,
+                goals_for=2,
+                goals_against=0,
+            ),
+            "B04": TeamFixture(
+                date="2026-12-19",
+                datetime_utc="2026-12-19T14:30:00Z",
+                competition="Bundesliga",
+                team_short="B04",
+                opponent="FC Augsburg",
+                opponent_short="FCA",
+                is_home=True,
+                is_finished=True,
+                goals_for=4,
+                goals_against=1,
+            ),
+        },
+    )
+
+    # 1. Michael Olise: falsely flagged INJURED on FotMob/old source, BUT played 90 min on 2026-12-18 -> MUST reset to FIT!
+    olise = RawPlayerStats(
+        name="Michael Olise",
+        team="FC Bayern München",
+        team_short="FCB",
+        position="MID",
+        games=14,
+        starts=13,
+        minutes=1120,
+        injury_status="Oberschenkelverletzung",
+        injury_return="Mehrere Wochen",
+        recent_appearances=[PlayerAppearance("2026-12-18", "Bundesliga", "SV Werder Bremen", 90, True)],
+    )
+    # 2. Alphonso Davies: played on 2026-12-18, mentioned ONLY in past-tense 2026-12-21 RSS -> MUST stay FIT!
+    davies = RawPlayerStats(
+        name="Alphonso Davies",
+        team="FC Bayern München",
+        team_short="FCB",
+        position="DEF",
+        games=12,
+        starts=12,
+        minutes=1040,
+        recent_appearances=[PlayerAppearance("2026-12-18", "Bundesliga", "SV Werder Bremen", 90, True)],
+    )
+    # 3. Joshua Kimmich: played on 2026-12-18, picked up 5th yellow (SUSPENDED) -> MUST STAY SUSPENDED!
+    kimmich = RawPlayerStats(
+        name="Joshua Kimmich",
+        team="FC Bayern München",
+        team_short="FCB",
+        position="MID",
+        games=14,
+        starts=14,
+        minutes=1260,
+        suspension_status="Gelbsperre (5. Gelbe)",
+        recent_appearances=[PlayerAppearance("2026-12-18", "Bundesliga", "SV Werder Bremen", 90, True)],
+    )
+    # 4. Nathan Tella: scored in B04 4:1 match report that also mentions another player's injury -> MUST stay FIT!
+    tella = RawPlayerStats(
+        name="Nathan Tella",
+        team="Bayer 04 Leverkusen",
+        team_short="B04",
+        position="FWD",
+        games=11,
+        starts=8,
+        minutes=740,
+        recent_appearances=[PlayerAppearance("2026-12-19", "Bundesliga", "FC Augsburg", 90, True)],
+    )
+    # 5. Exequiel Palacios: played 65 min on 2026-12-19, THEN fresh post-match article on 2026-12-21 confirms new injury -> KEPT INJURED!
+    palacios = RawPlayerStats(
+        name="Exequiel Palacios",
+        team="Bayer 04 Leverkusen",
+        team_short="B04",
+        position="MID",
+        games=10,
+        starts=9,
+        minutes=810,
+        recent_appearances=[PlayerAppearance("2026-12-19", "Bundesliga", "FC Augsburg", 65, True)],
+    )
+    # 6. Stale expired expected_return (> 7 days past: "Ende November 2026" on Dec 24) -> PRUNED!
+    expired_p = RawPlayerStats(
+        name="Sacha Boey",
+        team="FC Bayern München",
+        team_short="FCB",
+        position="DEF",
+        injury_status="Knieverletzung",
+        injury_return="Ende November 2026",
+    )
+
+    articles = [
+        # Past-tense retrospective sentence (must NOT flag Olise or Davies!)
+        NewsArticle(
+            date="2026-12-21",
+            source="90min",
+            title="Bayern-Hinrundenfazit",
+            summary="Zudem wurden auch schon Michael Olise und Alphonso Davies bereits von Verletzungen ausgebremst.",
+            team_short_hint="FCB",
+        ),
+        # Match report mentioning injury in sentence 1 and Tella scoring in sentence 2 (must NOT flag Tella!)
+        NewsArticle(
+            date="2026-12-22",
+            source="90min",
+            title="Leverkusen souverän",
+            summary="Jonas Hofmann fehlte wegen einer Muskelverletzung. Nathan Tella schraubte das Ergebnis in der Nachspielzeit auf 4:1.",
+            team_short_hint="B04",
+        ),
+        # Fresh post-match injury strictly AFTER 2026-12-19 match (MUST flag Palacios!)
+        NewsArticle(
+            date="2026-12-21",
+            source="Kicker",
+            title="Bittere Diagnose für Leverkusen",
+            summary="Exequiel Palacios erlitt im Training einen Muskelfaserriss und fällt mehrere Wochen aus.",
+            team_short_hint="B04",
+        ),
+        # Old RSS article (> 5 days old: 2026-12-15 -> 9 days before Dec 24) -> MUST be ignored!
+        NewsArticle(
+            date="2026-12-15",
+            source="Kicker",
+            title="Trainingspause in Leverkusen",
+            summary="Nathan Tella fällt mit muskulären Problemen aus.",
+            team_short_hint="B04",
+        ),
+    ]
+
+    old_gemini_absence = InjuryEntry(
+        name="Alphonso Davies",
+        team_short="FCB",
+        position="DEF",
+        status="Muskelverletzung",
+        expected_return="Unbekannt",
+        source="gemini-pk",
+        unavailable_type="INJURED",
+        reported_date="2026-12-16",  # > 5 days old, not FotMob confirmed -> ignored!
+    )
+
+    players = [olise, davies, kimmich, tella, palacios, expired_p]
+    ctx = ContextCollector().collect(
+        players=players,
+        articles=articles,
+        extra_absences=[old_gemini_absence],
+        schedule=schedule,
+        ref_date=ref,
+    )
+    teams = build_teams_briefings(schedule=schedule, context=ctx, raw_players=players)
+
+    fcb_unavail_names = {u.name for u in teams["FC Bayern München"].unavailable_players}
+    b04_unavail_names = {u.name for u in teams["Bayer 04 Leverkusen"].unavailable_players}
+
+    # Olise, Davies, Boey (expired), and Tella are all cleaned -> FIT!
+    assert "Michael Olise" not in fcb_unavail_names
+    assert "Alphonso Davies" not in fcb_unavail_names
+    assert "Sacha Boey" not in fcb_unavail_names
+    assert "Nathan Tella" not in b04_unavail_names
+
+    # Kimmich (SUSPENDED) and Palacios (fresh post-match injury) remain unavailable!
+    assert "Joshua Kimmich" in fcb_unavail_names
+    assert "Exequiel Palacios" in b04_unavail_names
+
+    # ScoringEngine confirms Michael Olise is FIT with YES for next match
+    scored = ScoringEngine().score_players(players, schedule, ctx, {}, now_utc=None, teams=teams)
+    olise_scored = next(p for p in scored if p.name == "Michael Olise")
+    assert olise_scored.health.status == "FIT"
+    assert olise_scored.health.fit_for_next_bl_match == "YES"
+    assert len(ctx.discarded_stale_injuries) >= 3
+
+    # Verify expired return date helper and FotMob historical guard
+    assert is_return_date_expired("Ende November 2026", ref, grace_days=7) is True
+    assert is_return_date_expired("Anfang Januar 2027", ref, grace_days=7) is False
+
+    hist_rec = RawPlayerStats(name="Test Hist", team="FC Bayern München", team_short="FCB", position="DEF")
+    parse_fotmob_player_page_data(
+        {
+            "injuryInformation": {
+                "name": "Knee injury",
+                "isHistorical": True,
+                "expectedReturn": {"expectedReturnFallback": "Late November 2026"},
+            },
+            "mainLeague": {"leagueId": 54},
+        },
+        hist_rec,
+        ref_date=ref,
+    )
+    assert hist_rec.injury_status is None

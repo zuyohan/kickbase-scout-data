@@ -95,7 +95,7 @@ def test_compute_player_health_fit_suspended_injured_and_doubtful() -> None:
     susp = compute_player_health(
         TeamUnavailablePlayer(
             name="Angelo Stiller",
-            position="MF",
+            position="MID",
             type="SUSPENDED",
             reason="Gelb-Rot-Sperre",
             expected_return="Nächstes Spiel",
@@ -112,7 +112,7 @@ def test_compute_player_health_fit_suspended_injured_and_doubtful() -> None:
     inj_no_ret = compute_player_health(
         TeamUnavailablePlayer(
             name="Test Spieler",
-            position="FW",
+            position="FWD",
             type="INJURED",
             reason="Muskelfaserriss",
             expected_return=None,
@@ -192,19 +192,19 @@ def test_competition_status_all_four_levels_and_surname_extraction() -> None:
         # GK: 1 starter + 1 backup (0 min -> not counted as relevant competitor) => LOW_COMPETITION
         _p("Manuel Neuer", "GK", 1170, 13),
         _p("Daniel Peretz", "GK", 0, 0),
-        # FW: 3 active players => 2 competitors => NORMAL
-        _p("Harry Kane", "FW", 1150, 14),
-        _p("Serge Gnabry", "FW", 680, 11),
-        _p("Mathys Tel", "FW", 320, 8),
+        # FWD: 3 active players => 2 competitors => NORMAL
+        _p("Harry Kane", "FWD", 1150, 14),
+        _p("Serge Gnabry", "FWD", 680, 11),
+        _p("Mathys Tel", "FWD", 320, 8),
         # DEF: 5 active players => 4 competitors => HIGH_COMPETITION
         _p("Dayot Upamecano", "DEF", 1200, 14),
         _p("Min-Jae Kim", "DEF", 1180, 14),
         _p("Alphonso Davies", "DEF", 1020, 12),
         _p("Raphaël Guerreiro", "DEF", 640, 10),
         _p("Josip Stanišić", "DEF", 360, 5),
-        # MF: 2 active + 1 injured teammate (Matthijs de Ligt test for particles!) => COMPETITOR_INJURED
-        _p("Joshua Kimmich", "MF", 1260, 14),
-        _p("Leon Goretzka", "MF", 720, 10),
+        # MID: 2 active + 1 injured teammate => COMPETITOR_INJURED
+        _p("Joshua Kimmich", "MID", 1260, 14),
+        _p("Leon Goretzka", "MID", 720, 10),
     ]
 
     # 1. LOW_COMPETITION (0 relevant GK competitors)
@@ -226,9 +226,9 @@ def test_competition_status_all_four_levels_and_surname_extraction() -> None:
 
     # 4. COMPETITOR_INJURED (overrides HIGH/NORMAL/LOW, lists clean surnames)
     unavail = [
-        TeamUnavailablePlayer(name="Aleksandar Pavlović", position="MF", type="INJURED", reason="Knieverletzung"),
-        TeamUnavailablePlayer(name="João Palhinha", position="MF", type="SUSPENDED", reason="Gelbsperre"),
-        TeamUnavailablePlayer(name="Joshua Kimmich", position="MF", type="INJURED", reason="Angeschlagen"),  # self excluded!
+        TeamUnavailablePlayer(name="Aleksandar Pavlović", position="MID", type="INJURED", reason="Knieverletzung"),
+        TeamUnavailablePlayer(name="João Palhinha", position="MID", type="SUSPENDED", reason="Gelbsperre"),
+        TeamUnavailablePlayer(name="Joshua Kimmich", position="MID", type="INJURED", reason="Angeschlagen"),  # self excluded!
     ]
     mf_status = compute_competition_status(squad[10], squad, unavailable_team_players=unavail, team_matches_season=14)
     assert mf_status.level == "COMPETITOR_INJURED"
@@ -242,14 +242,14 @@ def test_scoring_engine_populates_availability_health_and_competition_status() -
     context = ContextBundle(overrides=ManualOverrides())
     ref = date(2026, 12, 22)
 
-    p1 = RawPlayerStats(name="Florian Wirtz", team="Bayer 04 Leverkusen", team_short="B04", position="MF", games=14, starts=13, minutes=1170)
-    p2 = RawPlayerStats(name="Granit Xhaka", team="Bayer 04 Leverkusen", team_short="B04", position="MF", games=14, starts=14, minutes=1260)
+    p1 = RawPlayerStats(name="Florian Wirtz", team="Bayer 04 Leverkusen", team_short="B04", position="MID", games=14, starts=13, minutes=1170)
+    p2 = RawPlayerStats(name="Granit Xhaka", team="Bayer 04 Leverkusen", team_short="B04", position="MID", games=14, starts=14, minutes=1260)
     teams = {
         "Bayer 04 Leverkusen": TeamInfo(
             team="Bayer 04 Leverkusen",
             team_short="B04",
             unavailable_players=[
-                TeamUnavailablePlayer(name="Jonas Hofmann", position="MF", type="INJURED", reason="Muskelverletzung", expected_return="Mitte Januar 2027")
+                TeamUnavailablePlayer(name="Jonas Hofmann", position="MID", type="INJURED", reason="Muskelverletzung", expected_return="Mitte Januar 2027")
             ],
         )
     }

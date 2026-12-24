@@ -24,7 +24,8 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -37,6 +38,7 @@ from src.config import (
     FOTMOB_JITTER_RANGE,
     FOTMOB_MAX_WORKERS,
     HTTP_TIMEOUT_SECONDS,
+    POSITION_OVERRIDES_PATH,
 )
 from src.models import (
     DefendingDetails,
@@ -49,7 +51,8 @@ from src.models import (
     RawPlayerStats,
     ShootingDetails,
 )
-from src.utils.matching import player_match_key, resolve_team
+from src.processors.injury_prognosis import is_return_date_expired
+from src.utils.matching import normalize_ascii_simple, normalize_name, player_match_key, resolve_team
 from src.utils.translations import translate_absence_reason, translate_expected_return
 
 logger = logging.getLogger(__name__)
@@ -220,6 +223,181 @@ def _parse_float_value(raw: Any) -> float | None:
     return max(0.0, round(float(m.group(0)), 2))
 
 
+_VALID_POSITIONS: set[str] = {"GK", "DEF", "MID", "FWD"}
+
+_DETAIL_POSITION_EXACT: dict[str, Position] = {
+    # Goalkeeper
+    "gk": "GK",
+    "goalkeeper": "GK",
+    "keeper": "GK",
+    "torwart": "GK",
+    # Defenders (center-backs, full-backs, wing-backs)
+    "def": "DEF",
+    "defender": "DEF",
+    "defenders": "DEF",
+    "cb": "DEF",
+    "lcb": "DEF",
+    "rcb": "DEF",
+    "lb": "DEF",
+    "rb": "DEF",
+    "lwb": "DEF",
+    "rwb": "DEF",
+    "wb": "DEF",
+    "sw": "DEF",
+    "center back": "DEF",
+    "centre back": "DEF",
+    "center-back": "DEF",
+    "centre-back": "DEF",
+    "left back": "DEF",
+    "right back": "DEF",
+    "left-back": "DEF",
+    "right-back": "DEF",
+    "wing back": "DEF",
+    "wing-back": "DEF",
+    "left wing-back": "DEF",
+    "right wing-back": "DEF",
+    "left wing back": "DEF",
+    "right wing back": "DEF",
+    "full back": "DEF",
+    "full-back": "DEF",
+    # Midfielders (DM, CM, AM, LM, RM)
+    "mid": "MID",
+    "mf": "MID",
+    "midfielder": "MID",
+    "midfielders": "MID",
+    "cdm": "MID",
+    "dm": "MID",
+    "ldm": "MID",
+    "rdm": "MID",
+    "cm": "MID",
+    "lcm": "MID",
+    "rcm": "MID",
+    "cam": "MID",
+    "am": "MID",
+    "lam": "MID",
+    "ram": "MID",
+    "lm": "MID",
+    "rm": "MID",
+    "defensive midfielder": "MID",
+    "central midfielder": "MID",
+    "attacking midfielder": "MID",
+    "left midfielder": "MID",
+    "right midfielder": "MID",
+    # Forwards (strikers, second strikers, offensive wingers)
+    "fwd": "FWD",
+    "fw": "FWD",
+    "attacker": "FWD",
+    "attackers": "FWD",
+    "forward": "FWD",
+    "forwards": "FWD",
+    "striker": "FWD",
+    "st": "FWD",
+    "cf": "FWD",
+    "ss": "FWD",
+    "lw": "FWD",
+    "rw": "FWD",
+    "lf": "FWD",
+    "rf": "FWD",
+    "centre-forward": "FWD",
+    "center-forward": "FWD",
+    "centre forward": "FWD",
+    "center forward": "FWD",
+    "second striker": "FWD",
+    "winger": "FWD",
+    "left winger": "FWD",
+    "right winger": "FWD",
+}
+
+
+def map_fotmob_detail_position(raw: str | None) -> Position | None:
+    """
+    Map FotMob detail position labels/abbreviations consistently to Kickbase positions
+    (`GK`, `DEF`, `MID`, `FWD`).
+    """
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = re.sub(r"\s+", " ", raw.strip()).lower()
+    if not cleaned:
+        return None
+    if cleaned in _DETAIL_POSITION_EXACT:
+        return _DETAIL_POSITION_EXACT[cleaned]
+
+    # Split compound strings like "RW, CAM" or "CB / RB" and evaluate primary token first
+    parts = [p.strip() for p in re.split(r"[,/|]+", cleaned) if p.strip()]
+    for part in parts:
+        if part in _DETAIL_POSITION_EXACT:
+            return _DETAIL_POSITION_EXACT[part]
+        if "keeper" in part or "goal" in part or "torwart" in part:
+            return "GK"
+        if any(tok in part for tok in ("wing-back", "wing back", "full-back", "full back", "center back", "centre back", "center-back", "centre-back", "left back", "right back", "defend")):
+            return "DEF"
+        if "midfield" in part or "mittelfeld" in part:
+            return "MID"
+        if any(tok in part for tok in ("winger", "striker", "forward", "attack", "stürmer")):
+            return "FWD"
+    return None
+
+
+def load_position_overrides(path: Path = POSITION_OVERRIDES_PATH) -> dict[str, Position]:
+    """
+    Load optional `data/position_overrides.json` (`{"Player Name": "MID"}`).
+    Indexed under both `normalize_name` and `normalize_ascii_simple` for resilient lookup.
+    """
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {}
+        overrides: dict[str, Position] = {}
+        for name, raw_pos in raw.items():
+            if not isinstance(name, str) or name.startswith("_") or not isinstance(raw_pos, str):
+                continue
+            pos_up = raw_pos.strip().upper()
+            if pos_up == "MF":
+                pos_up = "MID"
+            elif pos_up == "FW":
+                pos_up = "FWD"
+            if pos_up not in _VALID_POSITIONS:
+                continue
+            pos_typed: Position = pos_up  # type: ignore[assignment]
+            n_g = normalize_name(name)
+            n_s = normalize_ascii_simple(name)
+            if n_g:
+                overrides[n_g] = pos_typed
+            if n_s:
+                overrides[n_s] = pos_typed
+        return overrides
+    except Exception as exc:
+        logger.warning("position_overrides.json konnte nicht gelesen werden (%s) — ignoriert.", exc)
+        return {}
+
+
+def lookup_position_override(player_name: str, overrides: dict[str, Position]) -> Position | None:
+    if not overrides or not player_name:
+        return None
+    return overrides.get(normalize_name(player_name)) or overrides.get(normalize_ascii_simple(player_name))
+
+
+def apply_position_overrides(
+    players: list[RawPlayerStats],
+    overrides: dict[str, Position] | None = None,
+    overrides_path: Path = POSITION_OVERRIDES_PATH,
+) -> int:
+    """Apply `position_overrides.json` with highest priority onto `RawPlayerStats` records."""
+    mapping = overrides if overrides is not None else load_position_overrides(overrides_path)
+    if not mapping:
+        return 0
+    applied = 0
+    for p in players:
+        forced = lookup_position_override(p.name, mapping)
+        if forced is not None:
+            p.position = forced
+            p.position_overridden = True
+            applied += 1
+    return applied
+
+
 def _map_squad_group_to_position(group_title: str) -> Position | None:
     low = group_title.strip().lower()
     if "coach" in low or "manager" in low:
@@ -229,21 +407,21 @@ def _map_squad_group_to_position(group_title: str) -> Position | None:
     if "defend" in low:
         return "DEF"
     if "attack" in low or "forward" in low or "striker" in low:
-        return "FW"
-    return "MF"
+        return "FWD"
+    return "MID"
 
 
 def _map_fotmob_position_codes(codes: list[int] | None) -> Position:
     if not codes:
-        return "MF"
+        return "MID"
     primary = codes[0]
     if primary == 11:
         return "GK"
     if 30 <= primary <= 59:
         return "DEF"
     if primary >= 100 or primary in (83, 87, 88, 104, 105, 106, 107, 115):
-        return "FW"
-    return "MF"
+        return "FWD"
+    return "MID"
 
 
 def _extract_next_data(html: str) -> dict[str, Any] | None:
@@ -261,6 +439,7 @@ def parse_fotmob_player_page_data(
     player_data: dict[str, Any],
     base_record: RawPlayerStats,
     league_id: int = FOTMOB_BUNDESLIGA_LEAGUE_ID,
+    ref_date: date | None = None,
 ) -> bool:
     """
     Parse FotMob SSR `pageProps.data` into `base_record` (in-place).
@@ -269,9 +448,37 @@ def parse_fotmob_player_page_data(
     if not isinstance(player_data, dict):
         return False
 
-    # Optional injury / suspension information directly from FotMob player profile
+    active_ref_date = ref_date or datetime.now(timezone.utc).date()
+
+    # Refine position from FotMob detailed primaryPosition unless explicitly overridden
+    if not base_record.position_overridden:
+        pos_desc = player_data.get("positionDescription")
+        if isinstance(pos_desc, dict):
+            prim = pos_desc.get("primaryPosition")
+            prim_label: str | None = None
+            if isinstance(prim, dict):
+                prim_label = str(prim.get("label") or "").strip() or None
+            elif isinstance(prim, str):
+                prim_label = prim.strip() or None
+            mapped_pos = map_fotmob_detail_position(prim_label)
+            if mapped_pos is None:
+                positions_list = pos_desc.get("positions")
+                if isinstance(positions_list, list):
+                    for pos_item in positions_list:
+                        if isinstance(pos_item, dict) and pos_item.get("isMainPosition"):
+                            str_pos = pos_item.get("strPosShort") or pos_item.get("strPos")
+                            if isinstance(str_pos, dict):
+                                mapped_pos = map_fotmob_detail_position(str(str_pos.get("label") or ""))
+                            elif isinstance(str_pos, str):
+                                mapped_pos = map_fotmob_detail_position(str_pos)
+                            if mapped_pos is not None:
+                                break
+            if mapped_pos is not None:
+                base_record.position = mapped_pos
+
+    # Strictly parse ONLY current active `injuryInformation` (never historical injury lists!)
     inj = player_data.get("injuryInformation")
-    if isinstance(inj, dict) and inj.get("name"):
+    if isinstance(inj, dict) and inj.get("name") and not inj.get("isHistorical"):
         reason = translate_absence_reason(str(inj.get("name")))
         ret = inj.get("expectedReturn")
         ret_raw: str | None = None
@@ -280,12 +487,17 @@ def parse_fotmob_player_page_data(
         elif isinstance(ret, str) and ret.strip():
             ret_raw = ret.strip()
         localized_ret = translate_expected_return(ret_raw, none_if_unknown=True)
-        if any(tok in reason.lower() for tok in ("sperre", "gesperrt", "susp")):
+        is_susp = any(tok in reason.lower() for tok in ("sperre", "gesperrt", "susp"))
+        if is_susp:
             base_record.suspension_status = reason
-        else:
+            base_record.injury_confirmed_by_fotmob = True
+            if localized_ret:
+                base_record.injury_return = localized_ret
+        elif not is_return_date_expired(localized_ret, active_ref_date, grace_days=7):
             base_record.injury_status = reason
-        if localized_ret:
-            base_record.injury_return = localized_ret
+            base_record.injury_confirmed_by_fotmob = True
+            if localized_ret:
+                base_record.injury_return = localized_ret
 
     # Check that firstSeasonStats corresponds to the active 1. Bundesliga season
     main_league = player_data.get("mainLeague") or {}
@@ -479,6 +691,7 @@ def parse_fotmob_match_preview_lineup(
     match_page_props: dict[str, Any],
     players_by_id: dict[int, RawPlayerStats],
     players_by_key: dict[str, RawPlayerStats],
+    ref_date: date | None = None,
 ) -> tuple[int, int, int]:
     """
     Extract upcoming-match unavailable players (`injury` & `suspension`) AND
@@ -488,6 +701,8 @@ def parse_fotmob_match_preview_lineup(
     """
     if not isinstance(match_page_props, dict):
         return 0, 0, 0
+
+    active_ref_date = ref_date or datetime.now(timezone.utc).date()
 
     content = match_page_props.get("content") or {}
     if not isinstance(content, dict):
@@ -540,15 +755,18 @@ def parse_fotmob_match_preview_lineup(
                 rec.predicted_xi_status = "BENCH"
                 bench_count += 1
 
-        # 3. Unavailable players (both suspensions & injuries!)
+        # 3. Unavailable players (strictly active upcoming-match suspensions & injuries!)
         unavail_raw = team_obj.get("unavailable") or []
         for entry in _flatten_lineup_players(unavail_raw):
             unav_info = entry.get("unavailability") if isinstance(entry.get("unavailability"), dict) else {}
             u_type_raw = str(unav_info.get("type") or "").strip().lower()
+            is_susp = "susp" in u_type_raw or "card" in u_type_raw
             exp_return = translate_expected_return(
                 str(unav_info.get("expectedReturn") or "").strip() or None,
                 none_if_unknown=True,
             )
+            if not is_susp and is_return_date_expired(exp_return, active_ref_date, grace_days=7):
+                continue
 
             rec = _find_player(entry, team_short)
             if rec is None:
@@ -557,11 +775,19 @@ def parse_fotmob_match_preview_lineup(
                 p_name = str(entry.get("name") or "").strip()
                 if not p_name:
                     continue
+                stub_pos = (
+                    map_fotmob_detail_position(str(entry.get("position") or ""))
+                    or _map_fotmob_position_codes(
+                        [int(entry["usualPlayingPositionId"])]
+                        if isinstance(entry.get("usualPlayingPositionId"), int)
+                        else None
+                    )
+                )
                 rec = RawPlayerStats(
                     name=p_name,
                     team=team_canonical,
                     team_short=team_short,
-                    position="MF",
+                    position=stub_pos,
                     fotmob_id=pid,
                     data_source="fotmob",
                     performance_source="fotmob",
@@ -571,8 +797,9 @@ def parse_fotmob_match_preview_lineup(
                     players_by_id[pid] = rec
                 players_by_key[player_match_key(p_name, team_short)] = rec
 
-            if "susp" in u_type_raw or "card" in u_type_raw:
+            if is_susp:
                 susp_count += 1
+                rec.injury_confirmed_by_fotmob = True
                 if not rec.suspension_status:
                     raw_reason = str(unav_info.get("reason") or unav_info.get("type") or "Suspended")
                     localized = translate_absence_reason(raw_reason)
@@ -582,6 +809,7 @@ def parse_fotmob_match_preview_lineup(
                 if not rec.injury_return:
                     rec.injury_return = exp_return or "Nächstes Spiel"
             else:
+                rec.injury_confirmed_by_fotmob = True
                 if not rec.injury_status:
                     raw_reason = str(unav_info.get("reason") or unav_info.get("type") or "Injured")
                     rec.injury_status = translate_absence_reason(raw_reason)
@@ -598,9 +826,11 @@ class FotMobCollector:
         self,
         max_workers: int = FOTMOB_MAX_WORKERS,
         timeout: float = HTTP_TIMEOUT_SECONDS,
+        position_overrides_path: Path = POSITION_OVERRIDES_PATH,
     ) -> None:
         self.max_workers = max(1, min(5, max_workers))
         self.timeout = timeout
+        self.position_overrides_path = position_overrides_path
         self._thread_local = threading.local()
 
     def _get_session(self) -> curl_requests.Session:
@@ -651,7 +881,8 @@ class FotMobCollector:
         self,
         now_utc: datetime | None = None,
     ) -> tuple[list[RawPlayerStats], list[str]]:
-        _ = now_utc or datetime.now(timezone.utc)
+        ref_date = (now_utc or datetime.now(timezone.utc)).date()
+        pos_overrides = load_position_overrides(self.position_overrides_path)
         warnings: list[str] = []
 
         # 1. Dynamic league overview: 18 Bundesliga teams + live season CDN stat URLs
@@ -684,7 +915,7 @@ class FotMobCollector:
         players_by_id: dict[int, RawPlayerStats] = {}
         with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
             squad_futures = {
-                pool.submit(self._fetch_team_squad, t_id, t_name, t_url): (t_id, t_name)
+                pool.submit(self._fetch_team_squad, t_id, t_name, t_url, ref_date, pos_overrides): (t_id, t_name)
                 for t_id, t_name, t_url in teams
             }
             for fut in as_completed(squad_futures):
@@ -718,7 +949,7 @@ class FotMobCollector:
                         m_props = fut.result()
                         if m_props:
                             sc, stc, bc = parse_fotmob_match_preview_lineup(
-                                m_props, players_by_id, players_by_key
+                                m_props, players_by_id, players_by_key, ref_date=ref_date
                             )
                             total_susp += sc
                             total_starters += stc
@@ -778,7 +1009,7 @@ class FotMobCollector:
                     continue
                 try:
                     pdata = fut.result()
-                    if pdata and parse_fotmob_player_page_data(pdata, rec):
+                    if pdata and parse_fotmob_player_page_data(pdata, rec, ref_date=ref_date):
                         detailed_ok += 1
                     elif rec.minutes > 0:
                         detailed_fail += 1
@@ -799,7 +1030,7 @@ class FotMobCollector:
             detailed_ok,
         )
 
-        # Deduplicate cleanly by (normalized_name, team_short)
+        # Deduplicate cleanly by (normalized_name, team_short) and enforce position overrides last
         deduped: dict[str, RawPlayerStats] = {}
         for rec in players_by_id.values():
             k = player_match_key(rec.name, rec.team_short)
@@ -807,7 +1038,9 @@ class FotMobCollector:
             if existing is None or rec.minutes > existing.minutes:
                 deduped[k] = rec
 
-        return list(deduped.values()), warnings
+        result_players = list(deduped.values())
+        apply_position_overrides(result_players, overrides=pos_overrides)
+        return result_players, warnings
 
     def _extract_league_teams(self, page_props: dict[str, Any]) -> list[tuple[int, str, str]]:
         teams: list[tuple[int, str, str]] = []
@@ -874,8 +1107,15 @@ class FotMobCollector:
         return pp if isinstance(pp, dict) else None
 
     def _fetch_team_squad(
-        self, team_id: int, team_raw_name: str, overview_page_url: str
+        self,
+        team_id: int,
+        team_raw_name: str,
+        overview_page_url: str,
+        ref_date: date | None = None,
+        pos_overrides: dict[str, Position] | None = None,
     ) -> list[RawPlayerStats]:
+        active_ref_date = ref_date or datetime.now(timezone.utc).date()
+        overrides = pos_overrides or {}
         squad_path = overview_page_url.replace("/overview/", "/squad/")
         url = f"{FOTMOB_BASE_URL}{squad_path}"
         html = self._get_text(url)
@@ -905,8 +1145,8 @@ class FotMobCollector:
         for group in groups:
             if not isinstance(group, dict):
                 continue
-            pos = _map_squad_group_to_position(str(group.get("title") or ""))
-            if pos is None:
+            group_pos = _map_squad_group_to_position(str(group.get("title") or ""))
+            if group_pos is None:
                 continue  # Coach überspringen
             for member in group.get("members") or []:
                 if not isinstance(member, dict):
@@ -916,16 +1156,47 @@ class FotMobCollector:
                 if not pid or not name:
                     continue
 
+                # Determine position: override > member detail position > squad group
+                forced_pos = lookup_position_override(name, overrides)
+                if forced_pos is not None:
+                    pos: Position = forced_pos
+                    pos_overridden = True
+                else:
+                    role_obj = member.get("role")
+                    role_str = (
+                        str(role_obj.get("fallback") or "")
+                        if isinstance(role_obj, dict)
+                        else str(role_obj or "")
+                    )
+                    pos_ids_desc = str(member.get("positionIdsDesc") or "")
+                    pos = (
+                        map_fotmob_detail_position(pos_ids_desc)
+                        or map_fotmob_detail_position(role_str)
+                        or group_pos
+                    )
+                    pos_overridden = False
+
                 squad_inj_status: str | None = None
                 squad_inj_return: str | None = None
                 squad_susp_status: str | None = None
+                confirmed_fotmob = False
+
                 if member.get("suspended"):
                     squad_susp_status = "Gesperrt"
-                if member.get("injured") or isinstance(member.get("injury"), dict):
-                    inj_obj = member.get("injury") if isinstance(member.get("injury"), dict) else {}
-                    squad_inj_status = "Verletzt"
+                    confirmed_fotmob = True
+
+                inj_obj = member.get("injury") if isinstance(member.get("injury"), dict) else {}
+                has_active_inj = bool(member.get("injured")) or bool(
+                    inj_obj.get("id") or inj_obj.get("name") or inj_obj.get("expectedReturn")
+                )
+                if has_active_inj and not inj_obj.get("isHistorical"):
                     exp_raw = str(inj_obj.get("expectedReturn") or "").strip() or None
-                    squad_inj_return = translate_expected_return(exp_raw, none_if_unknown=True)
+                    localized_ret = translate_expected_return(exp_raw, none_if_unknown=True)
+                    if not is_return_date_expired(localized_ret, active_ref_date, grace_days=7):
+                        raw_inj_name = str(inj_obj.get("name") or "").strip()
+                        squad_inj_status = translate_absence_reason(raw_inj_name) if raw_inj_name else "Verletzt"
+                        squad_inj_return = localized_ret
+                        confirmed_fotmob = True
 
                 records.append(
                     RawPlayerStats(
@@ -933,9 +1204,11 @@ class FotMobCollector:
                         team=team_name,
                         team_short=team_short,
                         position=pos,
+                        position_overridden=pos_overridden,
                         fotmob_id=pid,
                         injury_status=squad_inj_status,
                         injury_return=squad_inj_return,
+                        injury_confirmed_by_fotmob=confirmed_fotmob,
                         suspension_status=squad_susp_status,
                         data_source="fotmob",
                         performance_source="fotmob",

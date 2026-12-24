@@ -47,7 +47,7 @@ def test_team_info_pydantic_validation_and_strict_rejection() -> None:
                 },
                 {
                     "name": "Joshua Kimmich",
-                    "position": "MF",
+                    "position": "MID",
                     "type": "SUSPENDED",
                     "reason": "Gelbsperre (5. Gelbe)",
                     "expected_return": None,
@@ -73,7 +73,7 @@ def test_team_info_pydantic_validation_and_strict_rejection() -> None:
             "unavailable_players": [
                 {
                     "name": "Test",
-                    "position": "FW",
+                    "position": "FWD",
                     "type": "DOUBTFUL",
                     "reason": "Angeschlagen",
                     "expected_return": None,
@@ -180,7 +180,7 @@ def test_deduplicate_unavailable_players_merges_and_sorts_suspended_first() -> N
         InjuryEntry(
             name="Emre Can",
             team_short="BVB",
-            position="MF",
+            position="MID",
             status="Verletzt",
             expected_return="Unbekannt",
             source="fotmob",
@@ -189,7 +189,7 @@ def test_deduplicate_unavailable_players_merges_and_sorts_suspended_first() -> N
         InjuryEntry(
             name="Emre Can",
             team_short="BVB",
-            position="MF",
+            position="MID",
             status="Gelbsperre (5. Gelbe)",
             expected_return="Nächster Spieltag",
             source="rss",

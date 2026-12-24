@@ -45,8 +45,8 @@ from src.utils.matching import normalize_ascii_simple, normalize_name
 GOAL_POINTS_BY_POSITION: dict[Position, float] = {
     "GK": 100.0,
     "DEF": 100.0,
-    "MF": 90.0,
-    "FW": 80.0,
+    "MID": 90.0,
+    "FWD": 80.0,
 }
 ASSIST_POINTS = 35.0
 
@@ -54,14 +54,14 @@ ASSIST_POINTS = 35.0
 CLEAN_SHEET_BONUS_BY_POS: dict[Position, float] = {
     "GK": 30.0,
     "DEF": 20.0,
-    "MF": 10.0,
-    "FW": 0.0,
+    "MID": 10.0,
+    "FWD": 0.0,
 }
 GOALS_CONCEDED_MALUS_BY_POS: dict[Position, float] = {
     "GK": 10.0,
     "DEF": 7.0,
-    "MF": 3.0,
-    "FW": 1.0,
+    "MID": 3.0,
+    "FWD": 1.0,
 }
 
 # Offensive matchup multipliers by opponent difficulty (1 = easiest .. 5 = hardest)
@@ -90,11 +90,11 @@ NEUTRAL_MATCH_OUTCOME = (0.38, 0.28, 0.34, 0.26, 1.38)
 
 # Positional league averages per 90 min (used for Empirical Bayes damping below 270 min
 # and honest non-zero baselines when an individual FotMob field is None)
-POS_PRIOR_XG_P90: dict[Position, float] = {"GK": 0.0, "DEF": 0.05, "MF": 0.14, "FW": 0.34}
-POS_PRIOR_XA_P90: dict[Position, float] = {"GK": 0.0, "DEF": 0.06, "MF": 0.15, "FW": 0.12}
-POS_PRIOR_YELLOW_P90: dict[Position, float] = {"GK": 0.05, "DEF": 0.19, "MF": 0.18, "FW": 0.13}
-POS_PRIOR_RED_P90: dict[Position, float] = {"GK": 0.005, "DEF": 0.012, "MF": 0.008, "FW": 0.006}
-POS_DEFAULT_START_MINS: dict[Position, float] = {"GK": 89.0, "DEF": 82.0, "MF": 78.0, "FW": 75.0}
+POS_PRIOR_XG_P90: dict[Position, float] = {"GK": 0.0, "DEF": 0.05, "MID": 0.14, "FWD": 0.34}
+POS_PRIOR_XA_P90: dict[Position, float] = {"GK": 0.0, "DEF": 0.06, "MID": 0.15, "FWD": 0.12}
+POS_PRIOR_YELLOW_P90: dict[Position, float] = {"GK": 0.05, "DEF": 0.19, "MID": 0.18, "FWD": 0.13}
+POS_PRIOR_RED_P90: dict[Position, float] = {"GK": 0.005, "DEF": 0.012, "MID": 0.008, "FWD": 0.006}
+POS_DEFAULT_START_MINS: dict[Position, float] = {"GK": 89.0, "DEF": 82.0, "MID": 78.0, "FWD": 75.0}
 
 # Positional per-90 baseline counts for raw-point metrics (used ONLY when an individual field is None)
 _METRIC_BASELINE_P90: dict[Position, dict[str, float]] = {
@@ -138,7 +138,7 @@ _METRIC_BASELINE_P90: dict[Position, dict[str, float]] = {
         "dribbled_past": 0.65,
         "saves": 0.0,
     },
-    "MF": {
+    "MID": {
         "successful_passes": 42.0,
         "accurate_long_balls": 2.2,
         "line_breaking_passes": 5.2,
@@ -158,7 +158,7 @@ _METRIC_BASELINE_P90: dict[Position, dict[str, float]] = {
         "dribbled_past": 0.9,
         "saves": 0.0,
     },
-    "FW": {
+    "FWD": {
         "successful_passes": 20.0,
         "accurate_long_balls": 0.7,
         "line_breaking_passes": 2.4,
@@ -184,14 +184,14 @@ _METRIC_BASELINE_P90: dict[Position, dict[str, float]] = {
 _PASS_WEIGHT_BY_POS: dict[Position, float] = {
     "GK": 0.45,
     "DEF": 0.45,
-    "MF": 0.52,
-    "FW": 0.55,
+    "MID": 0.52,
+    "FWD": 0.55,
 }
 _SOT_WEIGHT_BY_POS: dict[Position, float] = {
     "GK": 6.0,
     "DEF": 6.5,
-    "MF": 6.5,
-    "FW": 7.5,
+    "MID": 6.5,
+    "FWD": 7.5,
 }
 
 # Positional baseline total raw points per 90 (for Empirical Bayes prior below 270 min)
@@ -199,8 +199,8 @@ POS_PRIOR_RAW_P90: dict[Position, tuple[float, float]] = {
     # (attacking_possession_prior_p90, defensive_prior_p90)
     "GK": (22.0, 42.0),
     "DEF": (38.0, 34.0),
-    "MF": (54.0, 18.0),
-    "FW": (46.0, 8.0),
+    "MID": (54.0, 18.0),
+    "FWD": (46.0, 8.0),
 }
 
 BAYESIAN_MIN_THRESHOLD = 270.0
@@ -515,11 +515,11 @@ def _compute_team_clean_sheet_bonus(
     # Team result (+20 win, +5 draw, -10 loss), scaled by minute share
     result_pts = (p_win * 20.0 + p_draw * 5.0 + p_loss * (-10.0)) * minute_factor
 
-    # Position-dependent Clean Sheet bonus (GK +30, DEF +20, MF +10, FW 0)
+    # Position-dependent Clean Sheet bonus (GK +30, DEF +20, MID +10, FWD 0)
     cs_val = CLEAN_SHEET_BONUS_BY_POS[position]
     cs_pts = p_cs * cs_val * (0.75 * p_start + 0.25 * minute_factor)
 
-    # Goals conceded penalty (GK/DEF much stronger than MF/FW)
+    # Goals conceded penalty (GK/DEF much stronger than MID/FWD)
     gc_malus = GOALS_CONCEDED_MALUS_BY_POS[position]
     gc_pts = -xga * gc_malus * minute_factor
 

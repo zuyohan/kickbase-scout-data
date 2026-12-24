@@ -8,7 +8,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-Position = Literal["GK", "DEF", "MF", "FW"]
+Position = Literal["GK", "DEF", "MID", "FWD"]
 Verdict = Literal["BUY", "WATCH", "AVOID"]
 RiskLevel = Literal["LOW", "MEDIUM", "HIGH"]
 LuckStatus = Literal["OVERPERFORMING", "FAIR", "UNDERPERFORMING"]
@@ -183,6 +183,8 @@ class PerformanceDetails(StrictBaseModel):
 
 class Performance(StrictBaseModel):
     index_score: int = Field(ge=0, le=100)
+    upside_bonus: int = Field(default=0, ge=0, le=12)
+    upside_bonus_label: str | None = Field(default=None)
     data_source: PerformanceDataSource
     minutes_played_season: int = Field(ge=0)
     matches_played_season: int = Field(ge=0)
@@ -425,7 +427,10 @@ class RawPlayerStats:
     fotmob_rating: float | None = None
     injury_status: str | None = None
     injury_return: str | None = None
+    injury_reported_date: str | None = None
+    injury_confirmed_by_fotmob: bool = False
     suspension_status: str | None = None
+    position_overridden: bool = False
     predicted_xi_status: PredictedXiStatus = "UNKNOWN"
     recent_appearances: list[PlayerAppearance] = field(default_factory=list)
     data_source: str = "fotmob"
@@ -454,3 +459,5 @@ class InjuryEntry:
     expected_return: str
     source: str = "rss"
     unavailable_type: UnavailableType = "INJURED"
+    reported_date: str | None = None
+    confirmed_by_fotmob: bool = False
