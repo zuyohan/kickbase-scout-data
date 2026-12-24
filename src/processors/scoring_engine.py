@@ -2,11 +2,12 @@
 Kickbase scoring engine (schema_version 2.0 — 100 % live season stats, no Kickbase point estimates):
 A. Workload, rotation risk & "Schonungs-Bonus"
 B. Startelf probability (0-98)
-C. Position-relative 6-category scores (`shooting`, `physical`, `passing`, `possession`,
-   `defending`, `discipline`) normalized per 90 min with <180 min damping & dynamic weight
-   redistribution for missing `null` categories -> `index_score` (0-100) + Luck-Check
+C. Position-relative 5-category scores (`shooting`, `passing`, `possession`,
+   `defending`, `discipline`) normalized per 90 min with <180 min damping & strict position-weighted
+   dynamic redistribution for missing `null` categories -> `index_score` (0-100) + `category_weights` + Luck-Check
 D. Opponent difficulty (next 4 Bundesliga matches)
 E. Weighted Buy-Score (0-100), Verdict (`BUY` / `WATCH` / `AVOID`) & German summary_reason
+F. Multi-stage Kickbase Matchday Points Prediction (`prediction`)
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from src.collectors.context_collector import ContextBundle
 from src.config import POSITION_CATEGORY_WEIGHTS, SCORING_WEIGHTS, VERDICT_THRESHOLDS
 from src.models import (
     CategoryScores,
+    CategoryWeights,
     CompetitionLevel,
     CompetitionStatus,
     LuckStatus,
@@ -42,11 +44,11 @@ from src.models import (
     Workload,
 )
 from src.processors.injury_prognosis import compute_player_health
+from src.processors.points_predictor import predict_matchday_points
 from src.utils.matching import make_short_name, normalize_ascii_simple, normalize_name, player_match_key
 
 CATEGORY_NAMES: tuple[str, ...] = (
     "shooting",
-    "physical",
     "passing",
     "possession",
     "defending",
@@ -90,14 +92,6 @@ def _metric_specs_by_category(pos: Position) -> dict[str, list[MetricSpec]]:
         (lambda r, m: _p90(r.performance_details.shooting.shots, m), 0.10, True, 3.5),
         (lambda r, m: _p90(r.performance_details.shooting.shots_on_target, m), 0.08, True, 1.5),
         (lambda r, m: _p90(r.performance_details.shooting.headed_shots, m), 0.04, True, 0.8),
-    ]
-
-    physical: list[MetricSpec] = [
-        (lambda r, m: _direct(r.performance_details.physical.top_speed_kmh, m), 0.25, True, 34.5),
-        (lambda r, m: _p90(r.performance_details.physical.distance_covered_km, m), 0.25, True, 11.5),
-        (lambda r, m: _p90(r.performance_details.physical.running_km, m), 0.15, True, 8.5),
-        (lambda r, m: _p90(r.performance_details.physical.sprinting_km, m), 0.18, True, 0.9),
-        (lambda r, m: _p90(r.performance_details.physical.sprints, m), 0.17, True, 28.0),
     ]
 
     passing: list[MetricSpec] = [
@@ -157,7 +151,6 @@ def _metric_specs_by_category(pos: Position) -> dict[str, list[MetricSpec]]:
 
     return {
         "shooting": shooting,
-        "physical": physical,
         "passing": passing,
         "possession": possession,
         "defending": defending,
@@ -197,29 +190,61 @@ def _percentile_z_score(
     return blended if higher_is_better else (100.0 - blended)
 
 
+def compute_weighted_category_index(
+    category_scores: CategoryScores,
+    position: Position,
+) -> tuple[int, CategoryWeights]:
+    """
+    Position-dependent weighted combination across the 5 active categories (`shooting`, `passing`,
+    `possession`, `defending`, `discipline`).
+    - Categories with `None` score or `0.0` position weight are excluded (never treated as 0).
+    - Remaining active weights are proportionally rescaled to sum to exactly 100 %.
+    - Returns `(index_score, category_weights)` where `category_weights` holds integer percentages
+      summing to 100 (or all 0 if no scored categories are available).
+    """
+    base_weights = POSITION_CATEGORY_WEIGHTS[position]
+    score_map = category_scores.model_dump()
+
+    active: dict[str, tuple[float, float]] = {}
+    for cat_name in CATEGORY_NAMES:
+        base_w = float(base_weights.get(cat_name, 0.0))
+        val = score_map.get(cat_name)
+        if base_w > 0.0 and val is not None:
+            active[cat_name] = (float(val), base_w)
+
+    if not active:
+        return 0, CategoryWeights()
+
+    total_base_weight = sum(w for _, w in active.values())
+    weighted_sum = sum(score * (w / total_base_weight) for score, w in active.values())
+    index_score = _clamp_int(weighted_sum, 0, 100)
+
+    # Convert effective weights to exact integer percentages summing to 100 (Largest Remainder Method)
+    exact_pcts = {cat: (w / total_base_weight) * 100.0 for cat, (_, w) in active.items()}
+    int_weights: dict[str, int] = {cat: 0 for cat in CATEGORY_NAMES}
+    for cat, pct in exact_pcts.items():
+        int_weights[cat] = int(math.floor(pct + 1e-12))
+
+    remainder = 100 - sum(int_weights.values())
+    if remainder > 0:
+        ranked = sorted(
+            exact_pcts.keys(),
+            key=lambda c: (exact_pcts[c] - int_weights[c], active[c][1]),
+            reverse=True,
+        )
+        for cat in ranked[:remainder]:
+            int_weights[cat] += 1
+
+    return index_score, CategoryWeights(**int_weights)
+
+
 def combine_category_scores(
     category_scores: CategoryScores,
     position: Position,
 ) -> int:
-    """
-    Section 5.2: Position-dependent weighted combination of available category scores.
-    Missing (`None`) categories are dynamically redistributed across remaining available categories.
-    """
-    weights = POSITION_CATEGORY_WEIGHTS[position]
-    score_map = category_scores.model_dump()
-
-    weighted_sum = 0.0
-    available_weight = 0.0
-    for cat_name, weight in weights.items():
-        val = score_map.get(cat_name)
-        if val is not None:
-            weighted_sum += float(val) * weight
-            available_weight += weight
-
-    if available_weight <= 0.0:
-        return 0
-
-    return _clamp_int(weighted_sum / available_weight, 0, 100)
+    """Return position-weighted 5-category `index_score` (0..100)."""
+    index_score, _ = compute_weighted_category_index(category_scores, position)
+    return index_score
 
 
 def compute_luck_status(
@@ -489,7 +514,7 @@ class ScoringEngine:
         raw_players: list[RawPlayerStats],
     ) -> dict[Position, dict[str, list[list[float]]]]:
         """
-        For each position (`GK`, `DEF`, `MF`, `FW`) and each of the 6 categories,
+        For each position (`GK`, `DEF`, `MF`, `FW`) and each of the 5 categories,
         collect live per-90 / rate value lists across active players of that position.
         """
         distributions: dict[Position, dict[str, list[list[float]]]] = {}
@@ -645,7 +670,7 @@ class ScoringEngine:
             predicted_xi_status=raw.predicted_xi_status,
         )
 
-        # C. Dynamic 6-category Performance-Index (no Kickbase point estimates!)
+        # C. Dynamic 5-category Position-Weighted Performance-Index (no Kickbase point estimates!)
         is_set_piece = name_simple in context.overrides.set_piece_takers
         performance = self._compute_performance(
             raw=raw,
@@ -716,6 +741,20 @@ class ScoringEngine:
             predicted_xi_status=raw.predicted_xi_status,
         )
 
+        # F. Multi-stage Kickbase Matchday Points Prediction for upcoming BL match
+        prediction = predict_matchday_points(
+            raw=raw,
+            performance=performance,
+            health=health,
+            workload=workload,
+            startelf_probability=startelf_prob,
+            upcoming_bl=upcoming_bl,
+            teams=teams,
+            team_matches_season=team_matches,
+            next_bl_date=next_bl_date,
+            ref_date=ref_date,
+        )
+
         kickbase_id = context.overrides.kickbase_ids.get(name_simple, "")
 
         return PlayerRecord(
@@ -735,6 +774,7 @@ class ScoringEngine:
             health=health,
             workload=workload,
             performance=performance,
+            prediction=prediction,
             press=press_items[:3],
             context=player_context,
         )
@@ -905,7 +945,7 @@ class ScoringEngine:
         return _clamp_int(prob, 0, 98)
 
     # ------------------------------------------------------------------
-    # Section 5: Dynamic 6-Category Performance-Index (Live FotMob / Fallback)
+    # Section 5: Dynamic 5-Category Performance-Index (Live FotMob / Fallback)
     # ------------------------------------------------------------------
 
     def _compute_performance(
@@ -938,6 +978,7 @@ class ScoringEngine:
                 xa=0.0,
                 set_piece_taker=is_set_piece_override,
                 category_scores=CategoryScores(),
+                category_weights=CategoryWeights(),
                 details=details,
             )
 
@@ -969,7 +1010,7 @@ class ScoringEngine:
             cat_results[cat_name] = _clamp_int(damped, 0, 100)
 
         category_scores = CategoryScores(**cat_results)
-        index_score = combine_category_scores(category_scores, raw.position)
+        index_score, category_weights = compute_weighted_category_index(category_scores, raw.position)
 
         # Infer set-piece taker from overrides or live crossing/chance-creation rates
         chances_p90 = _p90(details.passing.chances_created, mins_90) or 0.0
@@ -1005,6 +1046,7 @@ class ScoringEngine:
             xa=round(max(0.0, xa_val), 2),
             set_piece_taker=set_piece_taker,
             category_scores=category_scores,
+            category_weights=category_weights,
             details=details,
         )
 

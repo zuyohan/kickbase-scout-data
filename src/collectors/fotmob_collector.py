@@ -11,7 +11,7 @@ Architecture (100 % live on every run, zero hardcoded stats):
    to identify all active players (`minutes_played > 0`) and establish fast league-wide totals.
 4. Fetch live per-player season details (`https://www.fotmob.com/players/<id>/player`) concurrently
    (max 4 workers, random jitter, exponential backoff on 429/5xx) for every player with > 0 season minutes,
-   extracting exact live metrics across all 6 categories (`shooting`, `physical`, `passing`,
+   extracting exact live metrics across all 5 active categories (`shooting`, `passing`,
    `possession`, `defending`, `discipline`) and leaving genuinely unavailable metrics strictly `None`.
 """
 
@@ -43,7 +43,6 @@ from src.models import (
     DisciplineDetails,
     PassingDetails,
     PerformanceDetails,
-    PhysicalDetails,
     PlayerAppearance,
     Position,
     PossessionDetails,
@@ -89,20 +88,6 @@ _FOTMOB_STAT_MAP: dict[str, tuple[str, str, str]] = {
     "shotsontarget": ("shooting", "shots_on_target", "int"),
     "shots_on_target": ("shooting", "shots_on_target", "int"),
     "headed_shots": ("shooting", "headed_shots", "int"),
-    # Physical (parsed automatically whenever FotMob provides tracking metrics)
-    "physical_metrics_topspeed": ("physical", "top_speed_kmh", "float"),
-    "top_speed": ("physical", "top_speed_kmh", "float"),
-    "max_speed": ("physical", "top_speed_kmh", "float"),
-    "physical_metrics_distance_covered": ("physical", "distance_covered_km", "float"),
-    "distance_covered": ("physical", "distance_covered_km", "float"),
-    "total_distance": ("physical", "distance_covered_km", "float"),
-    "physical_metrics_running": ("physical", "running_km", "float"),
-    "running_distance": ("physical", "running_km", "float"),
-    "physical_metrics_sprinting": ("physical", "sprinting_km", "float"),
-    "sprinting_distance": ("physical", "sprinting_km", "float"),
-    "physical_metrics_number_of_sprints": ("physical", "sprints", "int"),
-    "number_of_sprints": ("physical", "sprints", "int"),
-    "sprints": ("physical", "sprints", "int"),
     # Passing (+ GK distribution)
     "assists": ("passing", "assists", "int"),
     "expected_assists": ("passing", "xa", "float"),
@@ -170,12 +155,6 @@ _FOTMOB_TITLE_FALLBACK_MAP: dict[str, tuple[str, str, str]] = {
     "shots": ("shooting", "shots", "int"),
     "shots on target": ("shooting", "shots_on_target", "int"),
     "headed shots": ("shooting", "headed_shots", "int"),
-    "top speed": ("physical", "top_speed_kmh", "float"),
-    "distance covered": ("physical", "distance_covered_km", "float"),
-    "running": ("physical", "running_km", "float"),
-    "sprinting": ("physical", "sprinting_km", "float"),
-    "number of sprints": ("physical", "sprints", "int"),
-    "sprints": ("physical", "sprints", "int"),
     "assists": ("passing", "assists", "int"),
     "xa": ("passing", "xa", "float"),
     "accurate passes": ("passing", "successful_passes", "int"),
@@ -350,7 +329,7 @@ def parse_fotmob_player_page_data(
             if parsed is not None:
                 base_record.assists = parsed
 
-    # 2. Detailed 6-category statsSection
+    # 2. Detailed 5-category statsSection
     stats_section = fs.get("statsSection")
     if not isinstance(stats_section, dict):
         return False
@@ -360,7 +339,6 @@ def parse_fotmob_player_page_data(
 
     cat_buckets: dict[str, dict[str, Any]] = {
         "shooting": {},
-        "physical": {},
         "passing": {},
         "possession": {},
         "defending": {},
@@ -406,39 +384,15 @@ def parse_fotmob_player_page_data(
             bucket_name, field_name, val_type = mapping
             parsed_val = _parse_int_value(raw_val) if val_type == "int" else _parse_float_value(raw_val)
             if parsed_val is not None:
-                # FotMob delivers physical distances in meters (e.g. "11167.3 m" or numeric meters)
-                if bucket_name == "physical" and field_name in (
-                    "distance_covered_km",
-                    "running_km",
-                    "sprinting_km",
-                ):
-                    raw_str = str(raw_val or "").strip().lower()
-                    is_explicit_meters = raw_str.endswith("m") and not raw_str.endswith("km")
-                    if is_explicit_meters or float(parsed_val) > 500.0:
-                        parsed_val = round(float(parsed_val) / 1000.0, 2)
                 cat_buckets[bucket_name][field_name] = parsed_val
                 parsed_any = True
 
     if not parsed_any:
         return False
 
-    # If FotMob delivered physical distances in meters, also normalize sprinting_km when > distance_covered_km
-    phys_b = cat_buckets["physical"]
-    dist_km = phys_b.get("distance_covered_km")
-    sprint_km = phys_b.get("sprinting_km")
-    if (
-        isinstance(sprint_km, float)
-        and (
-            (isinstance(dist_km, float) and sprint_km > dist_km)
-            or sprint_km > 40.0
-        )
-    ):
-        phys_b["sprinting_km"] = round(sprint_km / 1000.0, 2)
-
     # Merge into existing details (preserving any earlier CDN values only where SSR didn't provide them)
     existing = base_record.performance_details
     shooting = ShootingDetails(**{**existing.shooting.model_dump(), **cat_buckets["shooting"]})
-    physical = PhysicalDetails(**{**existing.physical.model_dump(), **cat_buckets["physical"]})
     passing = PassingDetails(**{**existing.passing.model_dump(), **cat_buckets["passing"]})
     possession = PossessionDetails(**{**existing.possession.model_dump(), **cat_buckets["possession"]})
     defending = DefendingDetails(**{**existing.defending.model_dump(), **cat_buckets["defending"]})
@@ -446,7 +400,6 @@ def parse_fotmob_player_page_data(
 
     base_record.performance_details = PerformanceDetails(
         shooting=shooting,
-        physical=physical,
         passing=passing,
         possession=possession,
         defending=defending,

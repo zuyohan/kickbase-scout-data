@@ -1,4 +1,4 @@
-"""Unit tests for dynamic 6-category scoring, null redistribution, position weights & FotMob parser."""
+"""Unit tests for dynamic 5-category position-weighted scoring, null redistribution & FotMob parser."""
 
 from __future__ import annotations
 
@@ -9,12 +9,12 @@ from src.collectors.fotmob_collector import parse_fotmob_player_page_data
 from src.collectors.schedule_collector import compute_opponent_difficulty
 from src.models import (
     CategoryScores,
+    CategoryWeights,
     DefendingDetails,
     DisciplineDetails,
     InjuredCompetitor,
     PassingDetails,
     PerformanceDetails,
-    PhysicalDetails,
     PlayerAppearance,
     PossessionDetails,
     PressItem,
@@ -31,6 +31,7 @@ from src.processors.scoring_engine import (
     combine_category_scores,
     compute_luck_status,
     compute_verdict,
+    compute_weighted_category_index,
 )
 from src.utils.matching import player_match_key
 
@@ -91,26 +92,85 @@ def _make_base_schedule() -> ScheduleBundle:
 
 
 def test_position_specific_weights_and_null_redistribution() -> None:
-    # FW: shooting 35%, possession 20%, passing 20%, physical 15%, defending 5%, discipline 5%
-    full_fw = CategoryScores(shooting=90, physical=70, passing=80, possession=80, defending=40, discipline=60)
-    # 90*0.35 + 70*0.15 + 80*0.20 + 80*0.20 + 40*0.05 + 60*0.05 = 31.5 + 10.5 + 16 + 16 + 2 + 3 = 79
-    assert combine_category_scores(full_fw, "FW") == 79
+    # 1. Explicit striker proof from specification:
+    # FW: shooting 45%, possession 22%, passing 20%, discipline 8%, defending 5%
+    # 90*0.45 + 32*0.22 + 33*0.20 + 82*0.08 + 21*0.05 = 40.5 + 7.04 + 6.60 + 6.56 + 1.05 = 61.75 -> 62
+    striker_scores = CategoryScores(
+        shooting=90,
+        defending=21,
+        passing=33,
+        possession=32,
+        discipline=82,
+    )
+    fw_idx, fw_weights = compute_weighted_category_index(striker_scores, "FW")
+    assert fw_idx == 62
+    assert fw_weights == CategoryWeights(
+        shooting=45,
+        passing=20,
+        possession=22,
+        defending=5,
+        discipline=8,
+    )
+    assert sum(fw_weights.model_dump().values()) == 100
 
-    # Missing physical (None) -> remaining 85% weight redistributed dynamically:
-    # (90*0.35 + 80*0.20 + 80*0.20 + 40*0.05 + 60*0.05) / 0.85 = 68.5 / 0.85 = 80.58 -> 81
-    no_phys_fw = CategoryScores(shooting=90, physical=None, passing=80, possession=80, defending=40, discipline=60)
-    assert combine_category_scores(no_phys_fw, "FW") == 81
+    # Same scores weighted as DEF (defending 45%, passing 25%, possession 15%, discipline 10%, shooting 5%):
+    # 21*0.45 + 33*0.25 + 32*0.15 + 82*0.10 + 90*0.05 = 9.45 + 8.25 + 4.80 + 8.20 + 4.50 = 35.2 -> 35
+    def_idx, def_weights = compute_weighted_category_index(striker_scores, "DEF")
+    assert def_idx == 35
+    assert def_weights == CategoryWeights(
+        shooting=5,
+        passing=25,
+        possession=15,
+        defending=45,
+        discipline=10,
+    )
+    assert def_idx < fw_idx
 
-    # Same scores weighted as DEF (defending 35%, passing 25%, possession 15%, physical 15%, shooting 5%, discipline 5%)
-    # must produce a significantly lower score than FW because defending is only 40 while shooting is 90!
-    assert combine_category_scores(no_phys_fw, "DEF") < combine_category_scores(no_phys_fw, "FW")
+    # MF weights: passing 35%, possession 25%, shooting 18%, defending 15%, discipline 7%
+    mf_idx, mf_weights = compute_weighted_category_index(striker_scores, "MF")
+    # 33*0.35 + 32*0.25 + 90*0.18 + 21*0.15 + 82*0.07 = 11.55 + 8.0 + 16.2 + 3.15 + 5.74 = 44.64 -> 45
+    assert mf_idx == 45
+    assert mf_weights == CategoryWeights(
+        shooting=18,
+        passing=35,
+        possession=25,
+        defending=15,
+        discipline=7,
+    )
 
-    # GK: defending 60%, passing 25%, discipline 15% (ignores shooting/possession/physical)
-    gk_partial = CategoryScores(shooting=10, physical=None, passing=60, possession=10, defending=80, discipline=None)
-    # (80*0.60 + 60*0.25) / 0.85 = 63 / 0.85 = 74.12 -> 74
-    assert combine_category_scores(gk_partial, "GK") == 74
+    # 2. Missing (`None`) category rescaled proportionally to 100% (never treated as 0!):
+    # FW without defending (base sum = 0.95):
+    # (90*0.45 + 32*0.22 + 33*0.20 + 82*0.08) / 0.95 = 60.70 / 0.95 = 63.89 -> 64
+    fw_no_def = CategoryScores(
+        shooting=90,
+        defending=None,
+        passing=33,
+        possession=32,
+        discipline=82,
+    )
+    no_def_idx, no_def_weights = compute_weighted_category_index(fw_no_def, "FW")
+    assert no_def_idx == 64
+    assert no_def_weights.defending == 0
+    assert sum(no_def_weights.model_dump().values()) == 100
+    assert no_def_weights.shooting == 47
 
-    # All categories None -> 0
+    # 3. GK: defending 65%, passing 25%, discipline 10% (ignores shooting & possession = 0%)
+    # With discipline=None -> active sum 0.90 -> (80*0.65 + 60*0.25) / 0.90 = 67 / 0.90 = 74.44 -> 74
+    gk_partial = CategoryScores(shooting=10, passing=60, possession=10, defending=80, discipline=None)
+    gk_idx, gk_weights = compute_weighted_category_index(gk_partial, "GK")
+    assert gk_idx == 74
+    assert gk_weights == CategoryWeights(
+        shooting=0,
+        passing=28,
+        possession=0,
+        defending=72,
+        discipline=0,
+    )
+
+    # 4. All categories None -> index 0 and all weights 0
+    empty_idx, empty_weights = compute_weighted_category_index(CategoryScores(), "MF")
+    assert empty_idx == 0
+    assert empty_weights == CategoryWeights()
     assert combine_category_scores(CategoryScores(), "MF") == 0
 
 
@@ -156,7 +216,6 @@ def test_cohort_scoring_and_low_minute_damping() -> None:
             performance_source="fotmob",
             performance_details=PerformanceDetails(
                 shooting=ShootingDetails(goals=goals, xg=xg, xgot=xg, non_penalty_xg=xg, shots=shots, shots_on_target=max(0, shots // 2)),
-                physical=PhysicalDetails(),  # Honestly None -> must become category_scores.physical = None!
                 passing=PassingDetails(
                     assists=max(0, int(round(2 * scale))),
                     xa=round(1.8 * scale, 2),
@@ -190,14 +249,16 @@ def test_cohort_scoring_and_low_minute_damping() -> None:
 
     assert by_name["Star Stürmer"].performance.index_score > by_name["Solider Stürmer"].performance.index_score
     assert by_name["Solider Stürmer"].performance.index_score > by_name["Schwacher Stürmer"].performance.index_score
-    # Physical had no live stats -> strictly None!
-    assert by_name["Star Stürmer"].performance.category_scores.physical is None
-    assert by_name["Star Stürmer"].performance.details.physical.top_speed_kmh is None
+    # Physical removed completely & FW weights sum to 100
+    assert not hasattr(by_name["Star Stürmer"].performance.category_scores, "physical")
+    assert sum(by_name["Star Stürmer"].performance.category_weights.model_dump().values()) == 100
+    assert by_name["Star Stürmer"].performance.category_weights.shooting == 45
     # < 180 min cameo must not outscore full-season star
     assert by_name["Joker Stürmer"].performance.index_score < by_name["Star Stürmer"].performance.index_score
     # 0-minute player -> index 0 and all category_scores None
     assert by_name["Bank Stürmer"].performance.index_score == 0
     assert by_name["Bank Stürmer"].performance.category_scores.shooting is None
+    assert by_name["Bank Stürmer"].performance.category_weights == CategoryWeights()
 
 
 def test_fotmob_ssr_parser_maps_live_fields_and_keeps_missing_null() -> None:
@@ -256,40 +317,12 @@ def test_fotmob_ssr_parser_maps_live_fields_and_keeps_missing_null() -> None:
     assert rec.starts == 11
     assert rec.performance_details.shooting.xgot == 4.8
     assert rec.performance_details.shooting.headed_shots is None  # Honestly omitted!
-    assert rec.performance_details.physical.top_speed_kmh is None  # Honestly omitted!
+    assert not hasattr(rec.performance_details, "physical")
     assert rec.performance_details.passing.line_breaking_passes == 67
     assert rec.performance_details.passing.successful_crosses == 12
     assert rec.performance_details.passing.successful_crosses_pct == 33.3
     assert rec.performance_details.discipline.yellow_cards == 2
     assert rec.performance_details.discipline.red_cards == 0
-
-    # Verify physical metrics meter -> km conversion when FotMob provides physical stats
-    phys_page = {
-        "mainLeague": {"leagueId": 54, "leagueName": "Bundesliga", "season": "2026/2027"},
-        "firstSeasonStats": {
-            "statsSection": {
-                "items": [
-                    {
-                        "title": "Physical",
-                        "items": [
-                            {"localizedTitleId": "physical_metrics_topspeed", "statValue": "33.8"},
-                            {"localizedTitleId": "physical_metrics_distance_covered", "statValue": "11167.3 m"},
-                            {"localizedTitleId": "physical_metrics_running", "statValue": "2974.7 m"},
-                            {"localizedTitleId": "physical_metrics_sprinting", "statValue": "120.9 m"},
-                            {"localizedTitleId": "physical_metrics_number_of_sprints", "statValue": "18"},
-                        ],
-                    }
-                ]
-            }
-        },
-    }
-    rec_phys = RawPlayerStats(name="Speed Spieler", team="1. FC Köln", team_short="KOE", position="FW")
-    assert parse_fotmob_player_page_data(phys_page, rec_phys) is True
-    assert rec_phys.performance_details.physical.top_speed_kmh == 33.8
-    assert rec_phys.performance_details.physical.distance_covered_km == 11.17
-    assert rec_phys.performance_details.physical.running_km == 2.97
-    assert rec_phys.performance_details.physical.sprinting_km == 0.12
-    assert rec_phys.performance_details.physical.sprints == 18
 
 
 def test_rest_bonus_and_warning_press_affect_buy_score() -> None:

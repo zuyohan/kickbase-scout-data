@@ -61,11 +61,17 @@ def _valid_v2_payload() -> dict:
                     "set_piece_taker": True,
                     "category_scores": {
                         "shooting": 92,
-                        "physical": None,
                         "passing": 95,
                         "possession": 84,
                         "defending": 68,
                         "discipline": 88,
+                    },
+                    "category_weights": {
+                        "shooting": 18,
+                        "passing": 35,
+                        "possession": 25,
+                        "defending": 15,
+                        "discipline": 7,
                     },
                     "details": {
                         "shooting": {
@@ -76,13 +82,6 @@ def _valid_v2_payload() -> dict:
                             "shots": 46,
                             "shots_on_target": 22,
                             "headed_shots": None,
-                        },
-                        "physical": {
-                            "top_speed_kmh": None,
-                            "distance_covered_km": None,
-                            "running_km": None,
-                            "sprinting_km": None,
-                            "sprints": None,
                         },
                         "passing": {
                             "assists": 3,
@@ -128,6 +127,28 @@ def _valid_v2_payload() -> dict:
                         },
                     },
                 },
+                "prediction": {
+                    "expected_points": 168,
+                    "range_low": 98,
+                    "range_high": 248,
+                    "expected_minutes": 84,
+                    "confidence": "HIGH",
+                    "next_matchday": 15,
+                    "next_opponent": "1. FC Köln",
+                    "is_home": True,
+                    "opponent_difficulty": 2,
+                    "breakdown": {
+                        "raw_points": 92.4,
+                        "scorer_points": 50.8,
+                        "team_clean_sheet_bonus": 26.5,
+                        "risk_adjustment": -1.7,
+                    },
+                    "factors": [
+                        "Gesetzter Stammspieler (~84 erw. Min., 92 % Startelf)",
+                        "Günstiges Heimspiel vs. 1. FC Köln (2/5, +24 % Offensiv-Faktor)",
+                        "Starke Rohpunkte-Basis (~92 Pkt. & Standard-Schütze)",
+                    ],
+                },
                 "press": [
                     {
                         "date": "2026-12-21",
@@ -159,10 +180,26 @@ def test_valid_v2_dataset_passes_strict_validation() -> None:
     assert dataset.meta.schema_version == "2.0"
     p = dataset.players[0]
     assert p.performance.data_source == "fotmob"
-    assert p.performance.category_scores.physical is None
-    assert p.performance.details.physical.top_speed_kmh is None
+    assert not hasattr(p.performance.category_scores, "physical")
+    assert not hasattr(p.performance.details, "physical")
+    assert p.performance.category_weights.passing == 35
     assert p.performance.details.shooting.headed_shots is None
     assert p.performance.details.passing.line_breaking_passes == 92
+    assert p.prediction is not None
+    assert p.prediction.expected_points == 168
+    assert p.prediction.confidence == "HIGH"
+
+
+def test_removed_physical_category_is_rejected() -> None:
+    with_phys_score = _valid_v2_payload()
+    with_phys_score["players"][0]["performance"]["category_scores"]["physical"] = 50
+    with pytest.raises(ValidationError):
+        PlayersDataset.model_validate(with_phys_score)
+
+    with_phys_details = _valid_v2_payload()
+    with_phys_details["players"][0]["performance"]["details"]["physical"] = {"top_speed_kmh": 33.1}
+    with pytest.raises(ValidationError):
+        PlayersDataset.model_validate(with_phys_details)
 
 
 def test_removed_kickbase_point_estimates_are_rejected() -> None:

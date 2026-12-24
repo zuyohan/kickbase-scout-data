@@ -19,6 +19,7 @@ PredictedXiStatus = Literal["STARTER", "BENCH", "UNKNOWN"]
 HealthStatus = Literal["FIT", "DOUBTFUL", "INJURED", "SUSPENDED"]
 FitForNextMatch = Literal["YES", "MAYBE", "NO"]
 CompetitionLevel = Literal["COMPETITOR_INJURED", "LOW_COMPETITION", "NORMAL", "HIGH_COMPETITION"]
+PredictionConfidence = Literal["HIGH", "MEDIUM", "LOW"]
 
 
 def _ensure_finite(value: float, digits: int = 2) -> float:
@@ -77,11 +78,18 @@ class Workload(StrictBaseModel):
 
 class CategoryScores(StrictBaseModel):
     shooting: int | None = Field(default=None, ge=0, le=100)
-    physical: int | None = Field(default=None, ge=0, le=100)
     passing: int | None = Field(default=None, ge=0, le=100)
     possession: int | None = Field(default=None, ge=0, le=100)
     defending: int | None = Field(default=None, ge=0, le=100)
     discipline: int | None = Field(default=None, ge=0, le=100)
+
+
+class CategoryWeights(StrictBaseModel):
+    shooting: int = Field(default=0, ge=0, le=100)
+    passing: int = Field(default=0, ge=0, le=100)
+    possession: int = Field(default=0, ge=0, le=100)
+    defending: int = Field(default=0, ge=0, le=100)
+    discipline: int = Field(default=0, ge=0, le=100)
 
 
 class ShootingDetails(StrictBaseModel):
@@ -94,19 +102,6 @@ class ShootingDetails(StrictBaseModel):
     headed_shots: int | None = Field(default=None, ge=0)
 
     @field_validator("xg", "xgot", "non_penalty_xg")
-    @classmethod
-    def validate_floats(cls, value: float | None) -> float | None:
-        return _ensure_optional_finite(value, digits=2)
-
-
-class PhysicalDetails(StrictBaseModel):
-    top_speed_kmh: float | None = Field(default=None, ge=0.0)
-    distance_covered_km: float | None = Field(default=None, ge=0.0)
-    running_km: float | None = Field(default=None, ge=0.0)
-    sprinting_km: float | None = Field(default=None, ge=0.0)
-    sprints: int | None = Field(default=None, ge=0)
-
-    @field_validator("top_speed_kmh", "distance_covered_km", "running_km", "sprinting_km")
     @classmethod
     def validate_floats(cls, value: float | None) -> float | None:
         return _ensure_optional_finite(value, digits=2)
@@ -180,7 +175,6 @@ class DisciplineDetails(StrictBaseModel):
 
 class PerformanceDetails(StrictBaseModel):
     shooting: ShootingDetails = Field(default_factory=ShootingDetails)
-    physical: PhysicalDetails = Field(default_factory=PhysicalDetails)
     passing: PassingDetails = Field(default_factory=PassingDetails)
     possession: PossessionDetails = Field(default_factory=PossessionDetails)
     defending: DefendingDetails = Field(default_factory=DefendingDetails)
@@ -199,6 +193,7 @@ class Performance(StrictBaseModel):
     xa: float = Field(ge=0.0)
     set_piece_taker: bool
     category_scores: CategoryScores
+    category_weights: CategoryWeights = Field(default_factory=CategoryWeights)
     details: PerformanceDetails
 
     @field_validator("xg", "xa")
@@ -264,6 +259,32 @@ class PlayerContext(StrictBaseModel):
     competition_status: CompetitionStatus = Field(default_factory=CompetitionStatus)
 
 
+class PredictionBreakdown(StrictBaseModel):
+    raw_points: float
+    scorer_points: float
+    team_clean_sheet_bonus: float
+    risk_adjustment: float
+
+    @field_validator("raw_points", "scorer_points", "team_clean_sheet_bonus", "risk_adjustment")
+    @classmethod
+    def validate_breakdown_floats(cls, value: float) -> float:
+        return _ensure_finite(value, digits=1)
+
+
+class MatchdayPrediction(StrictBaseModel):
+    expected_points: int = Field(ge=-20, le=260)
+    range_low: int = Field(ge=-50, le=260)
+    range_high: int = Field(ge=-20, le=350)
+    expected_minutes: int = Field(ge=0, le=90)
+    confidence: PredictionConfidence
+    next_matchday: int | None = Field(default=None, ge=1, le=38)
+    next_opponent: str | None = Field(default=None)
+    is_home: bool | None = Field(default=None)
+    opponent_difficulty: int | None = Field(default=None, ge=1, le=5)
+    breakdown: PredictionBreakdown
+    factors: list[str] = Field(default_factory=list, max_length=5)
+
+
 class PlayerRecord(StrictBaseModel):
     kickbase_id: str = Field(default="")
     name: str = Field(min_length=1)
@@ -276,6 +297,7 @@ class PlayerRecord(StrictBaseModel):
     health: PlayerHealth = Field(default_factory=PlayerHealth)
     workload: Workload
     performance: Performance
+    prediction: MatchdayPrediction | None = Field(default=None)
     press: list[PressItem] = Field(default_factory=list)
     context: PlayerContext
 

@@ -45,36 +45,35 @@ SCORING_WEIGHTS = {
     "context": 0.05,
 }
 
-# Position-specific weights across the 6 live FotMob performance categories (Section 5)
+# Position-specific weights across the 5 active FotMob performance categories (sum = 100%)
 POSITION_CATEGORY_WEIGHTS: dict[str, dict[str, float]] = {
     "FW": {
-        "shooting": 0.35,
-        "possession": 0.20,
+        "shooting": 0.45,
+        "possession": 0.22,
         "passing": 0.20,
-        "physical": 0.15,
+        "discipline": 0.08,
         "defending": 0.05,
-        "discipline": 0.05,
     },
     "MF": {
-        "passing": 0.30,
-        "possession": 0.20,
-        "shooting": 0.15,
+        "passing": 0.35,
+        "possession": 0.25,
+        "shooting": 0.18,
         "defending": 0.15,
-        "physical": 0.15,
-        "discipline": 0.05,
+        "discipline": 0.07,
     },
     "DEF": {
-        "defending": 0.35,
+        "defending": 0.45,
         "passing": 0.25,
         "possession": 0.15,
-        "physical": 0.15,
+        "discipline": 0.10,
         "shooting": 0.05,
-        "discipline": 0.05,
     },
     "GK": {
-        "defending": 0.60,
+        "defending": 0.65,
         "passing": 0.25,
-        "discipline": 0.15,
+        "discipline": 0.10,
+        "shooting": 0.00,
+        "possession": 0.00,
     },
 }
 

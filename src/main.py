@@ -4,7 +4,7 @@ Main orchestrator for Kickbase Scout Data Pipeline (schema_version 2.0).
 Run via: `python -m src.main`
 Collects 100 % live Bundesliga data on every run:
 - Schedule & Standings: OpenLigaDB (+ optional football-data.org / ESPN Euro fallback)
-- Primary Performance Stats (6 categories): FotMob live Bundesliga (League ID 54)
+- Primary Performance Stats (5 categories): FotMob live Bundesliga (League ID 54)
 - Multi-competition recent match minutes & fallback stats: Understat / ESPN
 - German Press & Coach Quotes: RSS feeds + optional YouTube PK transcripts + optional Gemini 2.5 Flash
 Validates strictly with Pydantic v2 and writes atomically to `public/players_data.json`.
@@ -43,7 +43,6 @@ from src.models import (
     Meta,
     PassingDetails,
     PerformanceDetails,
-    PhysicalDetails,
     PlayersDataset,
     PossessionDetails,
     RawPlayerStats,
@@ -81,7 +80,7 @@ def _load_previous_dataset(path: Path) -> PlayersDataset | None:
 
 
 def _has_rich_fotmob_details(details: PerformanceDetails) -> bool:
-    """Return True if at least 2 of the 6 categories contain live non-null fields."""
+    """Return True if at least 2 of the 5 active categories contain live non-null fields."""
     non_empty = 0
     for cat in CATEGORY_NAMES:
         bucket = getattr(details, cat)
@@ -107,7 +106,6 @@ def _merge_non_null_details(primary: PerformanceDetails, fallback: PerformanceDe
 
     merged_details = PerformanceDetails(
         shooting=_merge_model(ShootingDetails, primary.shooting, fallback.shooting),
-        physical=_merge_model(PhysicalDetails, primary.physical, fallback.physical),
         passing=_merge_model(PassingDetails, primary.passing, fallback.passing),
         possession=_merge_model(PossessionDetails, primary.possession, fallback.possession),
         defending=_merge_model(DefendingDetails, primary.defending, fallback.defending),
@@ -278,7 +276,7 @@ def run_pipeline(
             len(schedule.standings),
         )
 
-        # 2. Primary Live Stats: FotMob Bundesliga (League ID 54, 18 squads + 6 categories)
+        # 2. Primary Live Stats: FotMob Bundesliga (League ID 54, 18 squads + 5 categories)
         fotmob_players, fotmob_warnings = FotMobCollector().collect(now_utc=now_utc)
         all_warnings.extend(fotmob_warnings)
 
@@ -342,7 +340,7 @@ def run_pipeline(
         raw_players=raw_players,
     )
 
-    # 8. Scoring Engine (own-absence AVOID priority + FotMob Predicted-XI + 6 live performance categories)
+    # 8. Scoring Engine (own-absence AVOID priority + FotMob Predicted-XI + 5 categories + Matchday Prediction)
     scored_players = ScoringEngine().score_players(
         raw_players=raw_players,
         schedule=schedule,
@@ -444,7 +442,6 @@ def _print_diagnostic_summary(
         pa = perf["details"]["passing"]
         po = perf["details"]["possession"]
         df = perf["details"]["defending"]
-        ph = perf["details"]["physical"]
         print(
             f"\n  [{idx}] {sp['name']} ({sp['team']} / {sp['team_short']}, {sp['position']}) "
             f"— source={perf['data_source']}, {perf['matches_played_season']} Sp., {perf['minutes_played_season']} Min."
@@ -454,6 +451,7 @@ def _print_diagnostic_summary(
             f"Perf-Index: {perf['index_score']} | Luck: {perf['luck_status']}"
         )
         print(f"      Category Scores : {perf['category_scores']}")
+        print(f"      Category Weights: {perf.get('category_weights')}")
         print(
             f"      Shooting        : Tore={sh['goals']}, xG={sh['xg']}, xGOT={sh['xgot']}, "
             f"Schüsse={sh['shots']} (SoT={sh['shots_on_target']}, Kopf={sh['headed_shots']})"
@@ -472,7 +470,18 @@ def _print_diagnostic_summary(
             f"      Defending       : DefAct={df['defensive_contributions']}, Tackles={df['tackles']}, "
             f"Int={df['interceptions']}, Rec={df['recoveries']}, xGA={df['xg_against_on_pitch']}"
         )
-        print(f"      Physical        : {ph}")
+        pred = sp.get("prediction") or {}
+        if pred:
+            bd = pred.get("breakdown") or {}
+            venue = "H" if pred.get("is_home") else "A"
+            print(
+                f"      Prediction      : {pred.get('expected_points')} Pkt. "
+                f"[{pred.get('range_low')}..{pred.get('range_high')}] | "
+                f"Min={pred.get('expected_minutes')} | Conf={pred.get('confidence')} | "
+                f"vs. {pred.get('next_opponent')} ({venue}, Diff {pred.get('opponent_difficulty')}) | "
+                f"Raw={bd.get('raw_points')}, Scorer={bd.get('scorer_points')}, "
+                f"Team/CS={bd.get('team_clean_sheet_bonus')}, Risk={bd.get('risk_adjustment')}"
+            )
         avail = sp.get("availability") or {}
         hlth = sp.get("health") or {}
         comp = (sp.get("context") or {}).get("competition_status") or {}
@@ -581,6 +590,33 @@ def _print_diagnostic_summary(
             f"      * {isamp['name']} ({isamp['team_short']}): [{h['status']}] fit={h['fit_for_next_bl_match']}, "
             f"days={h['estimated_days_out']} — {h['prognosis_note']}"
         )
+
+    # Top-10 Kickbase Matchday Points Predictions
+    with_pred = [p for p in players if p.get("prediction")]
+    top_pred = sorted(
+        with_pred,
+        key=lambda p: (
+            -(p["prediction"]["expected_points"]),
+            -(p["performance"]["index_score"]),
+            p["name"],
+        ),
+    )[:10]
+    if top_pred:
+        print("\n  Top-10 Kickbase-Punkte-Prognose (nächster Bundesliga-Spieltag):")
+        for rank, tp in enumerate(top_pred, start=1):
+            pr = tp["prediction"]
+            bd = pr["breakdown"]
+            venue = "H" if pr["is_home"] else ("A" if pr["is_home"] is False else "?")
+            opp = pr["next_opponent"] or "–"
+            diff = pr["opponent_difficulty"] if pr["opponent_difficulty"] is not None else "?"
+            print(
+                f"    {rank:>2}. {tp['name']:<24} ({tp['team_short']}/{tp['position']:<3}) "
+                f"| {pr['expected_points']:>3} Pkt. [{pr['range_low']:>3}..{pr['range_high']:>3}] "
+                f"| {pr['expected_minutes']:>2} Min. | {pr['confidence']:<6} "
+                f"| {venue} vs. {opp:<22} (D{diff}) "
+                f"| Raw {bd['raw_points']:>5.1f} + Scr {bd['scorer_points']:>5.1f} "
+                f"+ T/CS {bd['team_clean_sheet_bonus']:>+5.1f} + Risk {bd['risk_adjustment']:>+5.1f}"
+            )
 
     print(
         f"\n  Schema & Größe: Pydantic v2 VALIDE | {size_bytes / 1024:.1f} KB "
